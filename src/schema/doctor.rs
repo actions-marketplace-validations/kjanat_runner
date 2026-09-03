@@ -1,54 +1,55 @@
-//! `doctor --json` schema **v3** — the structured diagnostic report.
+//! `doctor --json` schema, the structured diagnostic report.
 //!
-//! Implements the contract drafted in `schemas/doctor.v3-draft.schema.json`
-//! (now retired): instead of v2's flat detection dump, the report is an
-//! inventory — `invocation`/`environment`/`runner` provenance, per-ecosystem
-//! decisions with confidence, task `sources` as first-class objects, tasks
-//! with stable `fqn`s, PATH-probe `tools`, duplicate-name `conflicts`, and
-//! flattened `diagnostics` — plus a self-describing `resolution` policy
-//! block.
+//! A structured inventory, `invocation`/`environment`/`runner`
+//! provenance, per-ecosystem decisions with confidence, task `sources` as
+//! first-class objects, tasks with stable `fqn`s, PATH-probe `tools`,
+//! duplicate-name `conflicts`, and flattened `diagnostics`, plus a
+//! self-describing `resolution` policy block.
 //!
-//! Deliberate deltas from the draft, found while reviewing it against the
-//! codebase:
+//! Notes on the shape:
 //!
 //! - `tasks[].resolved` and `tasks[].source` are nullable: a
 //!   `package.json` script's command depends on PM resolution, which can
-//!   fail, and a source anchor file can be undiscoverable. The draft
-//!   required both non-null; lying was the alternative.
-//! - `sources[].kind` uses the v3 source labels (`cargo-alias`, `just`,
-//!   …) for cross-surface consistency with `why` v3, not the draft's
-//!   filename-flavored examples (`cargo-config`, `justfile`).
-//! - `overrides.pm`/`overrides.runner` are bare labels (per draft); the
-//!   provenance (`cli`/`env`/`config:…`) remains available on the v2
+//!   fail, and a source anchor file can be undiscoverable.
+//! - `sources[].kind` uses the structured source labels (`cargo-alias`,
+//!   `just`, …) shared with `why`, not the flat `list`/`info` labels.
+//! - `overrides.pm`/`overrides.runner` are bare labels; the provenance
+//!   (`cli`/`env`/`config:…`) remains available on the flat `list`/`info`
 //!   surface.
 //! - `project.workspace` is always `null` and `project.root_source` is
 //!   the root itself until workspace/root-anchor detection is modeled.
-//! - Speculative draft shapes nothing can emit yet are deferred rather
-//!   than declared: the rich `dependency` object (`tasks[].dependencies`
-//!   stays an always-empty array), `workspace`/`package_identity`
-//!   objects (fields stay null), the `tool_probe_error` variant (the
-//!   probe cannot error), the `binary`/`package-binary` tool kinds, and
-//!   the `debug`/`error` severities. Each gets declared when an
-//!   emitter exists — contracts should describe output, not ambition.
+//! - Shapes nothing can emit yet are deferred rather than declared: the
+//!   rich `dependency` object (`tasks[].dependencies` stays an
+//!   always-empty array), `workspace`/`package_identity` objects (fields
+//!   stay null), the `tool_probe_error` variant (the probe cannot
+//!   error), the `binary`/`package-binary` tool kinds, and the
+//!   `debug`/`error` severities. Each gets declared when an emitter
+//!   exists. Contracts should describe output, not ambition.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 
-use super::labels::source_label_for;
+use super::labels::structured_source_label;
+use crate::chain::FailurePolicy;
+use crate::cmd::install::InstallPlan;
 use crate::cmd::run::{resolve_python_pm, select_task_entry, source_depth, source_priority};
 use crate::resolver::{
-    FallbackPolicy, MismatchPolicy, ResolutionOverrides, ResolutionStep, Resolver,
+    CollisionPolicy, FallbackPolicy, MismatchPolicy, ResolutionOverrides, ResolutionStep, Resolver,
+    ScriptPolicy,
 };
 use crate::tool::node::detect_pm_from_manifest;
-use crate::types::{DetectionWarning, Ecosystem, PackageManager, ProjectContext, Task, TaskSource};
+use crate::types::{
+    DetectionWarning, Ecosystem, JsRuntime, PackageManager, ProjectContext, Task, TaskRunner,
+    TaskSource,
+};
 
-/// `runner doctor --json --schema-version 3` payload.
+/// `runner doctor --json` payload.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-pub(crate) struct DoctorReportV3<'a> {
+pub(crate) struct DoctorReport<'a> {
     #[serde(rename = "$schema")]
     #[cfg_attr(
         feature = "schema",
@@ -65,25 +66,25 @@ pub(crate) struct DoctorReportV3<'a> {
         schemars(description = "Payload discriminator; always \"runner.doctor\".")
     )]
     kind: &'static str,
-    invocation: InvocationV3,
-    environment: EnvironmentV3,
-    runner: RunnerInfoV3,
-    project: ProjectInfoV3,
-    overrides: OverridesV3,
-    ecosystems: Vec<EcosystemV3>,
-    sources: Vec<SourceV3>,
-    tasks: Vec<DoctorTaskV3<'a>>,
-    tools: Vec<ToolV3>,
-    conflicts: Vec<ConflictV3>,
-    diagnostics: Vec<DiagnosticV3>,
-    resolution: ResolutionPolicyV3,
+    invocation: Invocation,
+    environment: Environment,
+    runner: RunnerInfo,
+    project: ProjectInfo,
+    overrides: Overrides,
+    ecosystems: Vec<EcosystemEntry>,
+    sources: Vec<SourceEntry>,
+    tasks: Vec<DoctorTask<'a>>,
+    tools: Vec<Tool>,
+    conflicts: Vec<Conflict>,
+    diagnostics: Vec<Diagnostic>,
+    resolution: ResolutionPolicy,
 }
 
 /// How this report came to be: the exact process invocation.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct InvocationV3 {
+struct Invocation {
     argv: Vec<String>,
     cwd: String,
     #[cfg_attr(
@@ -97,7 +98,7 @@ struct InvocationV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct EnvironmentV3 {
+struct Environment {
     arch: &'static str,
     os: &'static str,
     path_entries: Vec<String>,
@@ -108,18 +109,18 @@ struct EnvironmentV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct RunnerInfoV3 {
+struct RunnerInfo {
     binary: String,
     name: String,
     version: &'static str,
-    schema_versions: SchemaVersionsV3,
+    schema_versions: SchemaVersions,
 }
 
 /// Latest schema version each `--json` surface speaks.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct SchemaVersionsV3 {
+struct SchemaVersions {
     doctor: u32,
     list: u32,
     why: u32,
@@ -129,7 +130,7 @@ struct SchemaVersionsV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct ProjectInfoV3 {
+struct ProjectInfo {
     monorepo: bool,
     root: String,
     #[cfg_attr(
@@ -150,29 +151,68 @@ struct ProjectInfoV3 {
     workspace: Option<serde_json::Value>,
 }
 
-/// Effective override stack, labels only. Provenance (cli/env/config)
-/// stays on the v2 surface.
+/// The overrides in effect for this run: `--pm`, `--fallback`, the
+/// `RUNNER_*` env vars, and the `runner.toml` policy sections, reported by
+/// their labels. Where each came from (CLI, env, or config) is on the
+/// `list`/`info` surface instead.
+// Covers every field on `ResolutionOverrides` except `parent_group_open` and
+// `parent_warned`, internal runner-to-runner env markers with nothing to
+// report. `every_resolution_overrides_field_is_reported_or_excluded` (bottom of
+// this file) fails the build if a new field misses both this struct and that
+// exclusion list.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct OverridesV3 {
+struct Overrides {
     explain: bool,
-    fallback: &'static str,
+    fallback: FallbackPolicy,
+    failure_policy: FailurePolicy,
+    install_pms: Vec<PackageManager>,
     no_warnings: bool,
+    on_collision: CollisionPolicy,
+    output_grouping: OutputGrouping,
     quiet: bool,
-    on_mismatch: &'static str,
-    pm: Option<&'static str>,
-    pm_by_ecosystem: BTreeMap<String, Option<&'static str>>,
-    prefer_runners: Vec<&'static str>,
-    runner: Option<&'static str>,
+    on_mismatch: MismatchPolicy,
+    pm: Option<PackageManager>,
+    pm_by_ecosystem: BTreeMap<Ecosystem, PackageManager>,
+    prefer_runners: Vec<TaskRunner>,
+    prefer_sources: Vec<&'static str>,
+    runner: Option<TaskRunner>,
+    runtime: Option<JsRuntime>,
+    script_policy: ScriptPolicy,
+    task_source_pins: BTreeMap<String, Vec<&'static str>>,
+}
+
+/// The three grouping toggles bundled so [`Overrides`] doesn't tip
+/// clippy's bool-count lint; each mirrors a same-named field on
+/// [`ResolutionOverrides`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Serialize)]
+#[cfg_attr(
+    feature = "schema",
+    schemars(
+        deny_unknown_fields,
+        description = "Whether task output is grouped into collapsible blocks, under GitHub \
+                       Actions and elsewhere."
+    )
+)]
+struct OutputGrouping {
+    /// Broad GitHub Actions grouping switch (`[github].group_output`).
+    group_output: bool,
+    /// Group parallel output under GitHub Actions
+    /// (`[github].group_parallel`).
+    github_group_parallel: bool,
+    /// Group parallel output outside GitHub Actions
+    /// (`[parallel].grouped`).
+    parallel_grouped: bool,
 }
 
 /// One detected ecosystem and the PM decision made for it.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct EcosystemV3 {
-    decision: EcosystemDecisionV3,
+struct EcosystemEntry {
+    decision: EcosystemDecision,
     name: &'static str,
     root: String,
     selected_package_manager: Option<&'static str>,
@@ -189,8 +229,8 @@ struct EcosystemV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct EcosystemDecisionV3 {
-    confidence: ConfidenceV3,
+struct EcosystemDecision {
+    confidence: Confidence,
     reason: String,
     selected: Option<&'static str>,
 }
@@ -199,7 +239,7 @@ struct EcosystemDecisionV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum ConfidenceV3 {
+enum Confidence {
     /// Explicit signal: override, manifest declaration, or lockfile.
     High,
     /// Inferred: PATH probe found a usable binary.
@@ -214,7 +254,7 @@ enum ConfidenceV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct SourceV3 {
+struct SourceEntry {
     exists: bool,
     #[cfg_attr(
         feature = "schema",
@@ -223,7 +263,7 @@ struct SourceV3 {
     id: String,
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "v3 source label (same convention as `why` v3).")
+        schemars(description = "Structured source label (same convention as `why`).")
     )]
     kind: &'static str,
     #[cfg_attr(
@@ -248,12 +288,12 @@ struct SourceV3 {
     task_pointer: Option<&'static str>,
 }
 
-/// One task in the doctor inventory. Same identity scheme as `why` v3
+/// One task in the doctor inventory. Same identity scheme as `why`
 /// (`fqn`, `source_pointer`, `aliases`, `definition`, `resolved`).
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct DoctorTaskV3<'a> {
+struct DoctorTask<'a> {
     aliases: Vec<&'a str>,
     cwd: String,
     definition: Option<&'a str>,
@@ -302,13 +342,13 @@ struct DoctorTaskV3<'a> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum DependencyKindV3 {
+enum DependencyKind {
     Runtime,
     PackageManager,
     TaskRunner,
 }
 
-impl DependencyKindV3 {
+impl DependencyKind {
     const fn label(self) -> &'static str {
         match self {
             Self::Runtime => "runtime",
@@ -322,15 +362,15 @@ impl DependencyKindV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct ToolV3 {
+struct Tool {
     #[cfg_attr(
         feature = "schema",
         schemars(description = "Stable tool identity: `tool:<kind>:<name>`.")
     )]
     id: String,
-    kind: DependencyKindV3,
+    kind: DependencyKind,
     name: &'static str,
-    probe: ToolProbeV3,
+    probe: ToolProbe,
     required: bool,
 }
 
@@ -339,7 +379,7 @@ struct ToolV3 {
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-enum ToolProbeV3 {
+enum ToolProbe {
     Found {
         path: String,
         #[cfg_attr(
@@ -353,18 +393,50 @@ enum ToolProbeV3 {
     Missing,
 }
 
-/// A task name claimed by more than one source: who wins, who is shadowed.
+/// A task-name or install-directory conflict, tagged by `kind`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
+#[serde(tag = "kind")]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct ConflictV3 {
-    kind: &'static str,
-    reason: String,
-    #[cfg_attr(feature = "schema", schemars(description = "FQN of the winning task."))]
-    selected: String,
-    selector: String,
-    severity: SeverityV3,
-    shadowed: Vec<String>,
+enum Conflict {
+    /// A task name claimed by more than one source: which task wins and which
+    /// fully-qualified task names are shadowed.
+    #[serde(rename = "duplicate-task-name")]
+    DuplicateTaskName {
+        reason: String,
+        #[cfg_attr(feature = "schema", schemars(description = "FQN of the winning task."))]
+        selected: String,
+        #[cfg_attr(feature = "schema", schemars(description = "Conflicting task name."))]
+        selector: String,
+        severity: Severity,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(description = "FQNs of the shadowed tasks.")
+        )]
+        shadowed: Vec<String>,
+    },
+    /// Package managers that write the same installation directory: which
+    /// package manager installs it and which package managers are shadowed.
+    #[serde(rename = "install-dir-collision")]
+    InstallDirCollision {
+        reason: String,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(description = "Label of the selected package manager.")
+        )]
+        selected: String,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(description = "Path of the conflicting installation directory.")
+        )]
+        selector: String,
+        severity: Severity,
+        #[cfg_attr(
+            feature = "schema",
+            schemars(description = "Labels of the shadowed package managers.")
+        )]
+        shadowed: Vec<String>,
+    },
 }
 
 /// Severity of a conflict or diagnostic. The draft's `debug`/`error`
@@ -372,7 +444,7 @@ struct ConflictV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum SeverityV3 {
+enum Severity {
     Info,
     Warning,
 }
@@ -382,14 +454,14 @@ enum SeverityV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct DiagnosticV3 {
+struct Diagnostic {
     #[cfg_attr(
         feature = "schema",
         schemars(description = "Stable warning category (the warning's source subsystem).")
     )]
     code: &'static str,
     message: String,
-    severity: SeverityV3,
+    severity: Severity,
     source: Option<&'static str>,
     task: Option<String>,
 }
@@ -399,51 +471,80 @@ struct DiagnosticV3 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct ResolutionPolicyV3 {
+struct ResolutionPolicy {
     fqn_policy: &'static str,
     precedence: Vec<&'static str>,
     short_name_policy: &'static str,
 }
 
-impl<'a> DoctorReportV3<'a> {
-    /// Build the v3 report. `resolve_shims` is forwarded to the Volta
-    /// shim classifier exactly like the v2 builder.
+impl<'a> DoctorReport<'a> {
+    /// Build the report. `resolve_shims` is forwarded to the Volta shim
+    /// classifier exactly like the flat `list`/`info` builder.
     pub(crate) fn build(
         ctx: &'a ProjectContext,
         overrides: &ResolutionOverrides,
         resolve_shims: bool,
     ) -> Self {
         let node_pm = Resolver::new(ctx, overrides).resolve_node_pm();
-        let schema_version = super::DOCTOR_CURRENT_VERSION;
+        let plan = crate::cmd::install::plan_install(ctx, overrides);
 
+        // A collision is the install plan's verdict, not a detection fact, so
+        // it joins the diagnostics here rather than riding in `ctx.warnings`
+        // where every command would flush it. A plan that refuses to resolve
+        // reports as a diagnostic too: `doctor` has to survive the
+        // configuration it exists to explain.
+        let plan_diagnostics: Vec<Diagnostic> = match &plan {
+            Ok(plan) => plan
+                .collisions
+                .iter()
+                .map(|collision| Diagnostic {
+                    code: "install",
+                    message: crate::cmd::install::collision_warning(
+                        collision.dir,
+                        &collision.writers,
+                    ),
+                    severity: Severity::Warning,
+                    source: Some("install"),
+                    task: None,
+                })
+                .collect(),
+            Err(err) => vec![Diagnostic {
+                code: "install",
+                message: err.to_string(),
+                severity: Severity::Warning,
+                source: Some("install"),
+                task: None,
+            }],
+        };
         let diagnostics = ctx
             .warnings
             .iter()
             .chain(node_pm.as_ref().map_or(&[][..], |d| &d.warnings))
-            .map(diagnostic_v3)
+            .map(diagnostic)
+            .chain(plan_diagnostics)
             .collect();
 
         Self {
-            schema: super::schema_url("doctor", schema_version),
-            schema_version,
+            schema: super::schema_url("doctor"),
+            schema_version: super::SCHEMA_VERSION,
             kind: "runner.doctor",
-            invocation: invocation_v3(),
-            environment: environment_v3(),
-            runner: runner_info_v3(),
-            project: ProjectInfoV3 {
+            invocation: invocation(),
+            environment: environment(),
+            runner: runner_info(),
+            project: ProjectInfo {
                 monorepo: ctx.is_monorepo,
                 root: ctx.root.display().to_string(),
                 root_source: ctx.root.display().to_string(),
                 workspace: None,
             },
-            overrides: overrides_v3(overrides),
-            ecosystems: ecosystems_v3(ctx, overrides, &node_pm, resolve_shims),
-            sources: sources_v3(ctx, schema_version),
-            tasks: tasks_v3(ctx, &node_pm, overrides, schema_version),
-            tools: tools_v3(ctx, &node_pm),
-            conflicts: conflicts_v3(ctx, overrides, schema_version),
+            overrides: overrides_report(overrides),
+            ecosystems: ecosystems(ctx, overrides, &node_pm, resolve_shims),
+            sources: sources(ctx),
+            tasks: tasks(ctx, &node_pm, overrides),
+            tools: tools(ctx, overrides, &node_pm),
+            conflicts: conflicts(ctx, overrides, plan.as_ref().ok()),
             diagnostics,
-            resolution: ResolutionPolicyV3 {
+            resolution: ResolutionPolicy {
                 fqn_policy: "exact-only",
                 precedence: vec![
                     "source-priority",
@@ -457,8 +558,8 @@ impl<'a> DoctorReportV3<'a> {
     }
 }
 
-fn invocation_v3() -> InvocationV3 {
-    InvocationV3 {
+fn invocation() -> Invocation {
+    Invocation {
         argv: std::env::args().collect(),
         cwd: std::env::current_dir()
             .map(|d| d.display().to_string())
@@ -467,8 +568,8 @@ fn invocation_v3() -> InvocationV3 {
     }
 }
 
-fn environment_v3() -> EnvironmentV3 {
-    EnvironmentV3 {
+fn environment() -> Environment {
+    Environment {
         arch: std::env::consts::ARCH,
         os: std::env::consts::OS,
         path_entries: std::env::var_os("PATH")
@@ -482,57 +583,77 @@ fn environment_v3() -> EnvironmentV3 {
     }
 }
 
-fn runner_info_v3() -> RunnerInfoV3 {
+fn runner_info() -> RunnerInfo {
     let binary = std::env::current_exe()
         .map_or_else(|_| "runner".to_string(), |exe| exe.display().to_string());
     let name = std::env::args_os()
         .next()
         .and_then(|arg0| crate::bin_name_from_arg0(&arg0))
         .unwrap_or_else(|| "runner".to_string());
-    RunnerInfoV3 {
+    RunnerInfo {
         binary,
         name,
         version: env!("CARGO_PKG_VERSION"),
-        schema_versions: SchemaVersionsV3 {
-            doctor: super::DOCTOR_CURRENT_VERSION,
-            list: super::CURRENT_VERSION,
-            why: super::WHY_CURRENT_VERSION,
+        schema_versions: SchemaVersions {
+            doctor: super::SCHEMA_VERSION,
+            list: super::SCHEMA_VERSION,
+            why: super::SCHEMA_VERSION,
         },
     }
 }
 
-fn overrides_v3(overrides: &ResolutionOverrides) -> OverridesV3 {
-    OverridesV3 {
+fn overrides_report(overrides: &ResolutionOverrides) -> Overrides {
+    Overrides {
         explain: overrides.explain,
-        fallback: match overrides.fallback {
-            FallbackPolicy::Probe => "probe",
-            FallbackPolicy::Npm => "npm",
-            FallbackPolicy::Error => "error",
-        },
+        fallback: overrides.fallback,
+        failure_policy: overrides.failure_policy,
+        install_pms: overrides.install_pms.clone(),
         no_warnings: overrides.no_warnings,
-        quiet: overrides.quiet,
-        on_mismatch: match overrides.on_mismatch {
-            MismatchPolicy::Warn => "warn",
-            MismatchPolicy::Error => "error",
-            MismatchPolicy::Ignore => "ignore",
+        on_collision: overrides.on_collision,
+        output_grouping: OutputGrouping {
+            group_output: overrides.group_output,
+            github_group_parallel: overrides.github_group_parallel,
+            parallel_grouped: overrides.parallel_grouped,
         },
-        pm: overrides.pm.as_ref().map(|o| o.pm.label()),
+        quiet: overrides.silences_runner(),
+        on_mismatch: overrides.on_mismatch,
+        pm: overrides.pm.as_ref().map(|o| o.pm),
         pm_by_ecosystem: overrides
             .pm_by_ecosystem
             .iter()
-            .map(|(eco, o)| (eco.label().to_string(), Some(o.pm.label())))
+            .map(|(&eco, o)| (eco, o.pm))
             .collect(),
-        prefer_runners: overrides.prefer_runners.iter().map(|r| r.label()).collect(),
-        runner: overrides.runner.as_ref().map(|o| o.runner.label()),
+        prefer_runners: overrides.prefer_runners.clone(),
+        prefer_sources: overrides
+            .prefer_sources
+            .iter()
+            .map(|&source| structured_source_label(source))
+            .collect(),
+        runner: overrides.runner.as_ref().map(|o| o.runner),
+        runtime: overrides.runtime.as_ref().map(|o| o.runtime),
+        script_policy: overrides.script_policy,
+        task_source_pins: overrides
+            .task_source_overrides
+            .iter()
+            .map(|(name, sources)| {
+                (
+                    name.clone(),
+                    sources
+                        .iter()
+                        .map(|&source| structured_source_label(source))
+                        .collect(),
+                )
+            })
+            .collect(),
     }
 }
 
-fn ecosystems_v3(
+fn ecosystems(
     ctx: &ProjectContext,
     overrides: &ResolutionOverrides,
     node_pm: &Result<crate::resolver::ResolvedPm, crate::resolver::ResolveError>,
     resolve_shims: bool,
-) -> Vec<EcosystemV3> {
+) -> Vec<EcosystemEntry> {
     let mut seen = Vec::new();
     for pm in &ctx.package_managers {
         let eco = pm.ecosystem();
@@ -544,29 +665,35 @@ fn ecosystems_v3(
     // Seeding from detected `package_managers` alone misses every Node
     // resolution that doesn't leave a lockfile-detected PM behind
     // (manifest `packageManager` without a lockfile, PATH-probe, npm
-    // fallback, override). In those cases `tasks_v3` still resolves
+    // fallback, override). In those cases `tasks` still resolves
     // `package.json` scripts via `npm run`, so dropping Node here would
     // emit an internally inconsistent document. Same predicate gates the
-    // node runtime entry in `tools_v3`.
+    // node runtime entry in `tools`.
     if has_node_context(ctx, node_pm) && !seen.contains(&Ecosystem::Node) {
         seen.push(Ecosystem::Node);
+    }
+    // Same reasoning as the Node patch-in above: a `[project.scripts]`
+    // task can resolve via `--pm`/`[pm].python`/detected PM without a
+    // lockfile-detected PM in `package_managers`.
+    if has_python_context(ctx, overrides) && !seen.contains(&Ecosystem::Python) {
+        seen.push(Ecosystem::Python);
     }
 
     seen.into_iter()
         .map(|eco| match eco {
-            Ecosystem::Node => node_ecosystem_v3(ctx, node_pm, resolve_shims),
-            Ecosystem::Python => python_ecosystem_v3(ctx, overrides),
-            other => single_pm_ecosystem_v3(ctx, other),
+            Ecosystem::Node => node_ecosystem(ctx, node_pm, resolve_shims),
+            Ecosystem::Python => python_ecosystem(ctx, overrides),
+            other => single_pm_ecosystem(ctx, other),
         })
         .collect()
 }
 
 /// Whether the project carries Node context, considering resolver and
-/// task signals — not just lockfile-detected `package_managers`. A Node
+/// task signals, not just lockfile-detected `package_managers`. A Node
 /// PM decision (`resolve_node_pm` Ok), a detected Node-ecosystem PM, or
 /// any `package.json`-sourced task each count. Gates Node inclusion in
-/// both [`ecosystems_v3`] and [`tools_v3`] so the two surfaces never
-/// disagree with what `tasks_v3` resolves.
+/// both [`ecosystems`] and [`tools`] so the two surfaces never
+/// disagree with what `tasks` resolves.
 fn has_node_context(
     ctx: &ProjectContext,
     node_pm: &Result<crate::resolver::ResolvedPm, crate::resolver::ResolveError>,
@@ -582,14 +709,31 @@ fn has_node_context(
             .any(|t| matches!(t.source, TaskSource::PackageJson))
 }
 
-fn node_ecosystem_v3(
+/// Whether the project carries Python context, considering resolver and
+/// task signals, not just lockfile-detected `package_managers`. Mirrors
+/// [`has_node_context`]; gates Python inclusion in both [`ecosystems`]
+/// and [`tools`] so neither surface disagrees with what `tasks`
+/// resolves.
+fn has_python_context(ctx: &ProjectContext, overrides: &ResolutionOverrides) -> bool {
+    resolve_python_pm(ctx, overrides).is_some()
+        || ctx
+            .package_managers
+            .iter()
+            .any(|pm| pm.ecosystem() == Ecosystem::Python)
+        || ctx
+            .tasks
+            .iter()
+            .any(|t| matches!(t.source, TaskSource::PyprojectScripts))
+}
+
+fn node_ecosystem(
     ctx: &ProjectContext,
     node_pm: &Result<crate::resolver::ResolvedPm, crate::resolver::ResolveError>,
     resolve_shims: bool,
-) -> EcosystemV3 {
+) -> EcosystemEntry {
     let (decision, selected) = match node_pm {
         Ok(decision) => (
-            EcosystemDecisionV3 {
+            EcosystemDecision {
                 confidence: confidence_for_step(&decision.via),
                 reason: decision.describe(),
                 selected: Some(decision.pm.label()),
@@ -597,8 +741,8 @@ fn node_ecosystem_v3(
             Some(decision.pm.label()),
         ),
         Err(err) => (
-            EcosystemDecisionV3 {
-                confidence: ConfidenceV3::None,
+            EcosystemDecision {
+                confidence: Confidence::None,
                 reason: format!("{err}"),
                 selected: None,
             },
@@ -609,10 +753,10 @@ fn node_ecosystem_v3(
     let manifest_decl = detect_pm_from_manifest(&ctx.root);
     let probes = super::project::probe_signals(&ctx.root, resolve_shims);
     // Shims are keyed by tool and carry the shim *manager* as data, not
-    // as the field name — Volta is merely the first manager the prober
+    // as the field name. Volta is merely the first manager the prober
     // classifies; asdf/mise/proto entries slot in without a contract
-    // change. (v2's `volta_shims` spelling is frozen; only v3 gets the
-    // generic shape.)
+    // change. (The flat `list`/`info` shape's `volta_shims` spelling is
+    // frozen; only this structured report gets the generic shape.)
     let shims = probes
         .volta_shims
         .iter()
@@ -630,7 +774,7 @@ fn node_ecosystem_v3(
         "shims": shims,
     });
 
-    EcosystemV3 {
+    EcosystemEntry {
         decision,
         name: "node",
         root: ctx.root.display().to_string(),
@@ -639,13 +783,13 @@ fn node_ecosystem_v3(
     }
 }
 
-fn python_ecosystem_v3(ctx: &ProjectContext, overrides: &ResolutionOverrides) -> EcosystemV3 {
+fn python_ecosystem(ctx: &ProjectContext, overrides: &ResolutionOverrides) -> EcosystemEntry {
     let resolved = resolve_python_pm(ctx, overrides);
     let (decision, selected) = resolved.map_or_else(
         || {
             (
-                EcosystemDecisionV3 {
-                    confidence: ConfidenceV3::None,
+                EcosystemDecision {
+                    confidence: Confidence::None,
                     reason: "no Python package manager detected".to_string(),
                     selected: None,
                 },
@@ -655,8 +799,8 @@ fn python_ecosystem_v3(ctx: &ProjectContext, overrides: &ResolutionOverrides) ->
         |decision| {
             let label = decision.pm.label();
             (
-                EcosystemDecisionV3 {
-                    confidence: ConfidenceV3::High,
+                EcosystemDecision {
+                    confidence: Confidence::High,
                     reason: decision.describe(),
                     selected: Some(label),
                 },
@@ -665,7 +809,7 @@ fn python_ecosystem_v3(ctx: &ProjectContext, overrides: &ResolutionOverrides) ->
         },
     );
 
-    EcosystemV3 {
+    EcosystemEntry {
         decision,
         name: "python",
         root: ctx.root.display().to_string(),
@@ -675,17 +819,17 @@ fn python_ecosystem_v3(ctx: &ProjectContext, overrides: &ResolutionOverrides) ->
 }
 
 /// Single-PM ecosystems (rust/go/deno/ruby/php): the detected manager
-/// *is* the decision — there is no competing-PM resolution chain.
-fn single_pm_ecosystem_v3(ctx: &ProjectContext, eco: Ecosystem) -> EcosystemV3 {
+/// *is* the decision; there is no competing-PM resolution chain.
+fn single_pm_ecosystem(ctx: &ProjectContext, eco: Ecosystem) -> EcosystemEntry {
     let selected = ctx
         .package_managers
         .iter()
         .find(|pm| pm.ecosystem() == eco)
         .map(|pm| pm.label());
 
-    EcosystemV3 {
-        decision: EcosystemDecisionV3 {
-            confidence: ConfidenceV3::High,
+    EcosystemEntry {
+        decision: EcosystemDecision {
+            confidence: Confidence::High,
             reason: format!(
                 "detected via {} project signal",
                 selected.unwrap_or("manifest")
@@ -710,18 +854,18 @@ fn detected_pm_signals(ctx: &ProjectContext, eco: Ecosystem) -> serde_json::Valu
     })
 }
 
-const fn confidence_for_step(step: &ResolutionStep) -> ConfidenceV3 {
+const fn confidence_for_step(step: &ResolutionStep) -> Confidence {
     match step {
         ResolutionStep::Override(_)
         | ResolutionStep::ManifestPackageManager
         | ResolutionStep::ManifestDevEngines { .. }
-        | ResolutionStep::Lockfile => ConfidenceV3::High,
-        ResolutionStep::PathProbe { .. } => ConfidenceV3::Medium,
-        ResolutionStep::LegacyNpmFallback => ConfidenceV3::Low,
+        | ResolutionStep::Lockfile => Confidence::High,
+        ResolutionStep::PathProbe { .. } => Confidence::Medium,
+        ResolutionStep::LegacyNpmFallback => Confidence::Low,
     }
 }
 
-fn sources_v3(ctx: &ProjectContext, schema_version: u32) -> Vec<SourceV3> {
+fn sources(ctx: &ProjectContext) -> Vec<SourceEntry> {
     let mut seen: Vec<TaskSource> = Vec::new();
     for task in &ctx.tasks {
         if !seen.contains(&task.source) {
@@ -731,15 +875,15 @@ fn sources_v3(ctx: &ProjectContext, schema_version: u32) -> Vec<SourceV3> {
 
     seen.into_iter()
         .map(|source| {
-            let kind = source_label_for(source, schema_version);
-            let anchor = anchor_file(source, &ctx.root);
+            let kind = structured_source_label(source);
+            let anchor = super::labels::source_anchor(source, &ctx.root);
             let path = anchor
                 .as_ref()
                 .map_or_else(String::new, |p| p.display().to_string());
             let relpath = anchor.as_ref().map_or_else(String::new, |p| {
                 p.strip_prefix(&ctx.root).unwrap_or(p).display().to_string()
             });
-            SourceV3 {
+            SourceEntry {
                 exists: anchor.as_ref().is_some_and(|p| p.is_file()),
                 id: format!("src:root:{kind}"),
                 kind,
@@ -753,14 +897,14 @@ fn sources_v3(ctx: &ProjectContext, schema_version: u32) -> Vec<SourceV3> {
         .collect()
 }
 
-fn tasks_v3<'a>(
+fn tasks<'a>(
     ctx: &'a ProjectContext,
     node_pm: &Result<crate::resolver::ResolvedPm, crate::resolver::ResolveError>,
     overrides: &ResolutionOverrides,
-    schema_version: u32,
-) -> Vec<DoctorTaskV3<'a>> {
+) -> Vec<DoctorTask<'a>> {
     let node_pm_label = node_pm.as_ref().ok().map(|d| d.pm.label());
     let python_pm_label = resolve_python_pm(ctx, overrides).map(|d| d.pm.label());
+    let runtime = overrides.js_runtime();
 
     // `anchor_file` walks the filesystem; resolve each distinct source
     // once instead of once per task.
@@ -768,13 +912,13 @@ fn tasks_v3<'a>(
         std::collections::HashMap::new();
     for task in &ctx.tasks {
         anchors.entry(task.source).or_insert_with(|| {
-            anchor_file(task.source, &ctx.root).map(|p| p.display().to_string())
+            super::labels::source_anchor(task.source, &ctx.root).map(|p| p.display().to_string())
         });
     }
 
     ctx.tasks
         .iter()
-        .map(|task| DoctorTaskV3 {
+        .map(|task| DoctorTask {
             aliases: ctx
                 .tasks
                 .iter()
@@ -787,13 +931,18 @@ fn tasks_v3<'a>(
             definition: task.alias_of.as_deref().or(task.run_target.as_deref()),
             dependencies: Vec::new(),
             description: task.description.as_deref(),
-            fqn: super::labels::fqn(task.source, &task.name, schema_version),
+            fqn: super::labels::fqn(task.source, &task.name),
             is_alias: task.alias_of.is_some(),
             name: &task.name,
-            resolved: resolved_command_v3(task, node_pm_label, python_pm_label),
+            resolved: super::labels::resolved_command(
+                task,
+                runtime,
+                node_pm_label,
+                python_pm_label,
+            ),
             self_executable: deno_task_self_executable(ctx, task),
             source: anchors.get(&task.source).cloned().flatten(),
-            source_pointer: source_pointer_v3(task),
+            source_pointer: super::labels::source_pointer(task),
         })
         .collect()
 }
@@ -812,55 +961,6 @@ fn deno_task_self_executable(ctx: &ProjectContext, task: &Task) -> bool {
         .is_some_and(|plan| plan.self_executable())
 }
 
-/// Effective command preview. Unlike `why` v3 (which only resolves the
-/// PM for the selected task), doctor resolves PMs project-wide, so
-/// `package.json`/`pyproject.toml` scripts resolve here whenever the
-/// ecosystem resolution succeeded.
-fn resolved_command_v3(
-    task: &Task,
-    node_pm: Option<&'static str>,
-    python_pm: Option<&'static str>,
-) -> Option<String> {
-    let name = &task.name;
-    match task.source {
-        TaskSource::CargoAliases => Some(task.alias_of.as_deref().map_or_else(
-            || format!("cargo {name}"),
-            |expansion| format!("cargo {expansion}"),
-        )),
-        TaskSource::DenoJson => Some(format!("deno task {name}")),
-        TaskSource::TurboJson => Some(format!("turbo run {name}")),
-        TaskSource::Makefile => Some(format!("make {name}")),
-        TaskSource::Justfile => Some(format!("just {name}")),
-        TaskSource::Taskfile => Some(format!("task {name}")),
-        TaskSource::BaconToml => Some(format!("bacon {name}")),
-        TaskSource::MiseToml => Some(format!("mise run {name}")),
-        TaskSource::GoPackage => Some(format!(
-            "go run {target}",
-            target = task.run_target.as_deref().unwrap_or(name)
-        )),
-        TaskSource::PackageJson => node_pm.map(|pm| format!("{pm} run {name}")),
-        TaskSource::PyprojectScripts => python_pm.map(|pm| format!("{pm} run {name}")),
-    }
-}
-
-/// Key path locating the task inside its source file; mirrors the
-/// `why` v3 convention.
-fn source_pointer_v3(task: &Task) -> Option<String> {
-    let name = &task.name;
-    match task.source {
-        TaskSource::CargoAliases => Some(format!("alias.{name}")),
-        TaskSource::PackageJson => Some(format!("scripts.{name}")),
-        TaskSource::DenoJson
-        | TaskSource::TurboJson
-        | TaskSource::Taskfile
-        | TaskSource::MiseToml => Some(format!("tasks.{name}")),
-        TaskSource::BaconToml => Some(format!("jobs.{name}")),
-        TaskSource::PyprojectScripts => Some(format!("project.scripts.{name}")),
-        TaskSource::Makefile | TaskSource::Justfile => Some(name.clone()),
-        TaskSource::GoPackage => None,
-    }
-}
-
 /// Container key holding tasks inside the source file.
 const fn task_container_key(source: TaskSource) -> Option<&'static str> {
     match source {
@@ -876,30 +976,11 @@ const fn task_container_key(source: TaskSource) -> Option<&'static str> {
     }
 }
 
-/// Config file anchoring a task source. Mirrors `cmd::why`'s anchor
-/// walk (file paths, not parent dirs).
-fn anchor_file(source: TaskSource, root: &Path) -> Option<PathBuf> {
-    use crate::tool;
-
-    match source {
-        TaskSource::PackageJson => tool::node::find_manifest_upwards(root),
-        TaskSource::DenoJson => tool::deno::find_config_upwards(root),
-        TaskSource::TurboJson => tool::turbo::find_config(root),
-        TaskSource::Makefile => tool::files::find_first(root, tool::make::FILENAMES),
-        TaskSource::Justfile => tool::just::find_file(root),
-        TaskSource::Taskfile => tool::files::find_first(root, tool::go_task::FILENAMES),
-        TaskSource::CargoAliases => tool::cargo_aliases::find_anchor(root),
-        TaskSource::GoPackage => tool::go_pm::find_file(root),
-        TaskSource::BaconToml => tool::files::find_first(root, tool::bacon::FILENAMES),
-        TaskSource::MiseToml => tool::mise::find_file(root),
-        TaskSource::PyprojectScripts => tool::python::find_pyproject_upwards(root),
-    }
-}
-
-fn tools_v3(
+fn tools(
     ctx: &ProjectContext,
+    overrides: &ResolutionOverrides,
     node_pm: &Result<crate::resolver::ResolvedPm, crate::resolver::ResolveError>,
-) -> Vec<ToolV3> {
+) -> Vec<Tool> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let pathext = std::env::var_os("PATHEXT");
     let pathext_ref = pathext.as_deref();
@@ -909,10 +990,25 @@ fn tools_v3(
     if has_node_context(ctx, node_pm) {
         tools.push(probe_tool(
             "node",
-            DependencyKindV3::Runtime,
+            DependencyKind::Runtime,
             ctx.current_node
                 .as_deref()
                 .map(|v| v.trim_start_matches('v').to_string()),
+            true,
+            &path,
+            pathext_ref,
+        ));
+    }
+    // Same reasoning as the node runtime probe above: a resolved
+    // `uv run <task>` must never reference an interpreter the tools
+    // surface claims absent.
+    if has_python_context(ctx, overrides) {
+        use crate::tool::python::PYTHON_BIN;
+
+        tools.push(probe_tool(
+            PYTHON_BIN,
+            DependencyKind::Runtime,
+            None,
             true,
             &path,
             pathext_ref,
@@ -937,7 +1033,7 @@ fn tools_v3(
         };
         tools.push(probe_tool(
             pm_binary_name(*pm),
-            DependencyKindV3::PackageManager,
+            DependencyKind::PackageManager,
             None,
             required,
             &path,
@@ -947,7 +1043,7 @@ fn tools_v3(
     for runner in &ctx.task_runners {
         tools.push(probe_tool(
             runner.label(),
-            DependencyKindV3::TaskRunner,
+            DependencyKind::TaskRunner,
             None,
             true,
             &path,
@@ -969,22 +1065,22 @@ const fn pm_binary_name(pm: PackageManager) -> &'static str {
 
 fn probe_tool(
     name: &'static str,
-    kind: DependencyKindV3,
+    kind: DependencyKind,
     version: Option<String>,
     required: bool,
     path: &std::ffi::OsStr,
     pathext: Option<&std::ffi::OsStr>,
-) -> ToolV3 {
+) -> Tool {
     let probe = crate::resolver::probe_path_for_doctor(name, path, pathext).map_or(
-        ToolProbeV3::Missing,
-        |hit| ToolProbeV3::Found {
+        ToolProbe::Missing,
+        |hit| ToolProbe::Found {
             // Prefer a version already known from detection (the node
             // runtime); otherwise ask the binary directly.
             version: version.or_else(|| probe_tool_version(&hit)),
             path: hit.display().to_string(),
         },
     );
-    ToolV3 {
+    Tool {
         id: format!("tool:{kind}:{name}", kind = kind.label()),
         kind,
         name,
@@ -1020,24 +1116,23 @@ fn probe_tool_version(binary: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn conflicts_v3(
+fn conflicts(
     ctx: &ProjectContext,
     overrides: &ResolutionOverrides,
-    schema_version: u32,
-) -> Vec<ConflictV3> {
+    plan: Option<&InstallPlan>,
+) -> Vec<Conflict> {
     let mut by_name: BTreeMap<&str, Vec<&Task>> = BTreeMap::new();
     for task in &ctx.tasks {
         by_name.entry(&task.name).or_default().push(task);
     }
 
-    by_name
+    let duplicate_names = by_name
         .into_iter()
         .filter(|(_, group)| group.len() > 1)
         .map(|(name, group)| {
             let selected = select_task_entry(ctx, overrides, &group);
-            let fqn_of = |task: &Task| super::labels::fqn(task.source, &task.name, schema_version);
-            ConflictV3 {
-                kind: "duplicate-task-name",
+            let fqn_of = |task: &Task| super::labels::fqn(task.source, &task.name);
+            Conflict::DuplicateTaskName {
                 reason: format!(
                     "{count} sources define `{name}`; lowest (source_priority={priority}, \
                      source_depth={depth}, display_order={order}, alias-last) key wins",
@@ -1048,13 +1143,42 @@ fn conflicts_v3(
                 ),
                 selected: fqn_of(selected),
                 selector: name.to_string(),
-                severity: SeverityV3::Info,
+                severity: Severity::Info,
                 shadowed: group
                     .iter()
                     .filter(|task| !std::ptr::eq(**task, selected))
                     .map(|task| fqn_of(task))
                     .collect(),
             }
+        });
+
+    duplicate_names
+        .chain(plan.into_iter().flat_map(install_dir_conflicts))
+        .collect()
+}
+
+/// The install plan's directory verdicts, in the same who-wins/who-is-shadowed
+/// shape a duplicate task name reports under.
+///
+/// Only *resolved* directories appear. A directory the user told runner to
+/// share has no winner and no shadowed party (every writer runs), so it
+/// reports as a diagnostic instead of a conflict with two lying fields.
+fn install_dir_conflicts(plan: &InstallPlan) -> Vec<Conflict> {
+    plan.shadowed
+        .iter()
+        .map(|shadow| Conflict::InstallDirCollision {
+            reason: format!(
+                "{} and {} both install into {}/; the package manager resolved for the ecosystem \
+                 installs it and the other is skipped. List both in `[install].pms` to run them \
+                 anyway.",
+                shadow.winner.label(),
+                shadow.loser.label(),
+                shadow.dir,
+            ),
+            selected: shadow.winner.label().to_string(),
+            selector: shadow.dir.to_string(),
+            severity: Severity::Info,
+            shadowed: vec![shadow.loser.label().to_string()],
         })
         .collect()
 }
@@ -1067,11 +1191,11 @@ fn display_depth(depth: usize) -> String {
     }
 }
 
-fn diagnostic_v3(warning: &DetectionWarning) -> DiagnosticV3 {
-    DiagnosticV3 {
+fn diagnostic(warning: &DetectionWarning) -> Diagnostic {
+    Diagnostic {
         code: warning.source(),
         message: warning.detail(),
-        severity: SeverityV3::Warning,
+        severity: Severity::Warning,
         source: Some(warning.source()),
         task: None,
     }
@@ -1118,7 +1242,7 @@ const fn civil_from_days(days: i64) -> (i64, i64, i64) {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{DoctorReportV3, rfc3339_utc};
+    use super::{DoctorReport, rfc3339_utc};
     use crate::resolver::ResolutionOverrides;
     use crate::types::{Ecosystem, PackageManager, ProjectContext, Task, TaskSource};
 
@@ -1131,6 +1255,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -1150,7 +1275,7 @@ mod tests {
     fn rfc3339_known_vectors() {
         assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339_utc(86_400), "1970-01-02T00:00:00Z");
-        // 2000-02-29 — leap day in a century-leap year.
+        // 2000-02-29, leap day in a century-leap year.
         assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339_utc(951_868_799), "2000-02-29T23:59:59Z");
         assert_eq!(rfc3339_utc(951_868_800), "2000-03-01T00:00:00Z");
@@ -1159,16 +1284,16 @@ mod tests {
     #[test]
     fn v3_report_carries_contract_constants() {
         let ctx = context(vec![]);
-        let report = DoctorReportV3::build(&ctx, &ResolutionOverrides::default(), false);
+        let report = DoctorReport::build(&ctx, &ResolutionOverrides::default(), false);
         let json = serde_json::to_value(&report).expect("report should serialize");
 
         assert_eq!(json["kind"], "runner.doctor");
-        assert_eq!(json["schema_version"], 3);
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["overrides"]["quiet"], serde_json::json!(false));
         assert!(
             json["$schema"]
                 .as_str()
-                .is_some_and(|s| s.contains("doctor.v3"))
+                .is_some_and(|s| s.contains("doctor.schema.json"))
         );
         assert_eq!(json["resolution"]["fqn_policy"], "exact-only");
         assert_eq!(json["project"]["workspace"], serde_json::Value::Null);
@@ -1182,7 +1307,7 @@ mod tests {
     #[test]
     fn v3_report_lists_rust_ecosystem_with_high_confidence() {
         let ctx = context(vec![]);
-        let report = DoctorReportV3::build(&ctx, &ResolutionOverrides::default(), false);
+        let report = DoctorReport::build(&ctx, &ResolutionOverrides::default(), false);
         let json = serde_json::to_value(&report).expect("report should serialize");
 
         let eco = &json["ecosystems"][0];
@@ -1196,7 +1321,7 @@ mod tests {
         let mut alias = task("t", TaskSource::CargoAliases);
         alias.alias_of = Some("test".to_string());
         let ctx = context(vec![alias, task("t", TaskSource::Justfile)]);
-        let report = DoctorReportV3::build(&ctx, &ResolutionOverrides::default(), false);
+        let report = DoctorReport::build(&ctx, &ResolutionOverrides::default(), false);
         let json = serde_json::to_value(&report).expect("report should serialize");
 
         let conflict = &json["conflicts"][0];
@@ -1216,7 +1341,7 @@ mod tests {
         let mut alias = task("t", TaskSource::CargoAliases);
         alias.alias_of = Some("test".to_string());
         let ctx = context(vec![alias]);
-        let report = DoctorReportV3::build(&ctx, &ResolutionOverrides::default(), false);
+        let report = DoctorReport::build(&ctx, &ResolutionOverrides::default(), false);
         let json = serde_json::to_value(&report).expect("report should serialize");
 
         let task = &json["tasks"][0];
@@ -1232,7 +1357,7 @@ mod tests {
     fn v3_report_keeps_node_when_only_package_json_tasks_present() {
         // package.json scripts with no lockfile-detected Node PM: the
         // resolver still resolves them via `npm run`, so `ecosystems`
-        // and `tools` must surface Node too — otherwise the document is
+        // and `tools` must surface Node too; otherwise the document is
         // internally inconsistent (tasks reference a runtime the rest of
         // the report claims absent).
         let ctx = context(vec![task("build", TaskSource::PackageJson)]);
@@ -1242,7 +1367,7 @@ mod tests {
                 .any(|pm| pm.ecosystem() == Ecosystem::Node),
             "precondition: no Node PM detected"
         );
-        let report = DoctorReportV3::build(&ctx, &ResolutionOverrides::default(), false);
+        let report = DoctorReport::build(&ctx, &ResolutionOverrides::default(), false);
         let json = serde_json::to_value(&report).expect("report should serialize");
 
         let ecosystems = json["ecosystems"].as_array().expect("ecosystems array");
@@ -1258,9 +1383,67 @@ mod tests {
     }
 
     #[test]
+    fn v3_report_keeps_python_when_only_pyproject_scripts_tasks_present() {
+        // Mirrors v3_report_keeps_node_when_only_package_json_tasks_present:
+        // a bare pyproject.toml with [project.scripts] but no uv.lock/poetry
+        // markers still resolves tasks via the detected/overridden Python
+        // PM, so ecosystems/tools must surface Python too.
+        use crate::tool::python::PYTHON_BIN;
+
+        let ctx = context(vec![task("build", TaskSource::PyprojectScripts)]);
+        assert!(
+            !ctx.package_managers
+                .iter()
+                .any(|pm| pm.ecosystem() == Ecosystem::Python),
+            "precondition: no Python PM detected"
+        );
+        let report = DoctorReport::build(&ctx, &ResolutionOverrides::default(), false);
+        let json = serde_json::to_value(&report).expect("report should serialize");
+
+        let ecosystems = json["ecosystems"].as_array().expect("ecosystems array");
+        assert!(
+            ecosystems.iter().any(|e| e["name"] == "python"),
+            "python ecosystem must be present when pyproject.toml tasks exist"
+        );
+        let tools = json["tools"].as_array().expect("tools array");
+        assert!(
+            tools.iter().any(|t| t["name"] == PYTHON_BIN),
+            "python runtime tool must be probed when pyproject.toml tasks exist"
+        );
+    }
+
+    #[test]
+    fn forced_runtime_previews_package_json_scripts_through_the_runtime() {
+        // A forced runtime dispatches package.json scripts through its own
+        // runner; `resolved` must match that, not the resolved PM's command.
+        let overrides = ResolutionOverrides::from_cli_and_env(
+            crate::resolver::CliOverrides {
+                runtime: Some("bun"),
+                ..crate::resolver::CliOverrides::default()
+            },
+            crate::resolver::DiagnosticFlags::default(),
+            crate::cli::ChainFailureFlags::default(),
+            None,
+        )
+        .expect("runtime override should parse");
+        let ctx = context(vec![task("build", TaskSource::PackageJson)]);
+        let report = DoctorReport::build(&ctx, &overrides, false);
+        let json = serde_json::to_value(&report).expect("report should serialize");
+
+        let build = json["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .find(|t| t["name"] == "build")
+            .expect("build task present");
+        assert_eq!(build["resolved"], "bun --bun run build");
+        assert_eq!(json["overrides"]["runtime"], "bun");
+    }
+
+    #[test]
     fn v3_report_probes_detected_pms_as_tools() {
         let ctx = context(vec![]);
-        let report = DoctorReportV3::build(&ctx, &ResolutionOverrides::default(), false);
+        let report = DoctorReport::build(&ctx, &ResolutionOverrides::default(), false);
         let json = serde_json::to_value(&report).expect("report should serialize");
 
         let tool = &json["tools"][0];
@@ -1269,5 +1452,186 @@ mod tests {
         assert_eq!(tool["id"], "tool:package-manager:cargo");
         let status = tool["probe"]["status"].as_str().expect("probe status");
         assert!(status == "found" || status == "missing");
+    }
+
+    #[test]
+    fn report_surfaces_previously_missing_override_fields() {
+        use std::collections::BTreeMap;
+
+        use crate::chain::FailurePolicy;
+        use crate::resolver::ScriptPolicy;
+        use crate::types::PackageManager;
+
+        let overrides = ResolutionOverrides {
+            failure_policy: FailurePolicy::KeepGoing,
+            group_output: false,
+            github_group_parallel: false,
+            parallel_grouped: true,
+            install_pms: vec![PackageManager::Npm, PackageManager::Pnpm],
+            script_policy: ScriptPolicy::Deny,
+            prefer_sources: vec![TaskSource::Justfile, TaskSource::CargoAliases],
+            task_source_overrides: BTreeMap::from([(
+                "build".to_string(),
+                vec![TaskSource::Justfile],
+            )]),
+            ..ResolutionOverrides::default()
+        };
+
+        let ctx = context(vec![]);
+        let report = DoctorReport::build(&ctx, &overrides, false);
+        let json = serde_json::to_value(&report).expect("report should serialize");
+
+        let ov = &json["overrides"];
+        assert_eq!(ov["failure_policy"], "keep-going");
+        assert_eq!(ov["output_grouping"]["group_output"], false);
+        assert_eq!(ov["output_grouping"]["github_group_parallel"], false);
+        assert_eq!(ov["output_grouping"]["parallel_grouped"], true);
+        assert_eq!(ov["install_pms"], serde_json::json!(["npm", "pnpm"]));
+        assert_eq!(ov["script_policy"], "deny");
+        assert_eq!(
+            ov["prefer_sources"],
+            serde_json::json!(["just", "cargo-alias"])
+        );
+        assert_eq!(ov["task_source_pins"]["build"], serde_json::json!(["just"]));
+    }
+
+    /// Drift guard: every field on [`ResolutionOverrides`] must appear
+    /// either in the reflected [`Overrides`] schema or in the exclusion
+    /// list below (with a reason). The macro's single field list both
+    /// exhaustively destructures the struct (a new field fails to compile
+    /// until listed) and feeds the checked names, so the list can't go
+    /// stale relative to the destructure.
+    ///
+    /// Two fields are reported under a different name/shape than
+    /// `ResolutionOverrides` uses, both to dodge clippy lints:
+    /// `task_source_overrides` reports as `task_source_pins`
+    /// (`struct_field_names`, it would otherwise end with the struct's
+    /// own name), and `group_output`/`github_group_parallel`/
+    /// `parallel_grouped` nest under `output_grouping`
+    /// (`struct_excessive_bools`). `RENAMED`/the `output_grouping` unnest
+    /// below account for both.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn every_resolution_overrides_field_is_reported_or_excluded() {
+        // Internal runner-to-runner plumbing (inherited env markers),
+        // never user overrides, nothing meaningful to report.
+        // `parent_*` are internal runner-to-runner plumbing. `host_stream` and
+        // `task_verbosity` are the host-tool verbosity knobs, which affect the
+        // spawned tool's flags rather than runner's own resolution, so they're
+        // not part of the doctor resolution report (the runner-facing quiet
+        // level still is, as `quiet`).
+        const EXCLUDED: &[&str] = &[
+            "parent_group_open",
+            "parent_warned",
+            "host_stream",
+            "task_verbosity",
+        ];
+        // resolver field name -> name it's actually reported under. `quiet_level`
+        // reports as the boolean-ish `quiet` (runner's own output silenced).
+        const RENAMED: &[(&str, &str)] = &[
+            ("task_source_overrides", "task_source_pins"),
+            ("quiet_level", "quiet"),
+        ];
+
+        // One list, two jobs: exhaustively destructure ResolutionOverrides
+        // (a new field fails to compile until added here) and name the
+        // fields the assertion loop checks.
+        macro_rules! resolution_overrides_fields {
+            ($($field:ident),* $(,)?) => {{
+                let ResolutionOverrides { $($field: _),* } = ResolutionOverrides::default();
+                [$(stringify!($field)),*]
+            }};
+        }
+        let resolution_overrides_fields = resolution_overrides_fields![
+            pm,
+            pm_by_ecosystem,
+            runner,
+            runtime,
+            prefer_runners,
+            prefer_sources,
+            task_source_overrides,
+            fallback,
+            on_mismatch,
+            no_warnings,
+            quiet_level,
+            host_stream,
+            task_verbosity,
+            explain,
+            failure_policy,
+            group_output,
+            github_group_parallel,
+            parallel_grouped,
+            install_pms,
+            script_policy,
+            on_collision,
+            parent_group_open,
+            parent_warned,
+        ];
+
+        let schema = serde_json::to_value(schemars::schema_for!(super::Overrides))
+            .expect("Overrides schema should serialize");
+        let top_properties = schema["properties"]
+            .as_object()
+            .expect("Overrides schema must have properties");
+        let mut reported: std::collections::BTreeSet<&str> =
+            top_properties.keys().map(String::as_str).collect();
+
+        // Unnest OutputGrouping so its 3 fields match by their
+        // ResolutionOverrides names instead of living behind a
+        // container the resolver struct doesn't have.
+        reported.remove("output_grouping");
+        let grouping_def = top_properties["output_grouping"]["$ref"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("#/$defs/"))
+            .expect("output_grouping field must $ref a $defs entry");
+        let grouping_properties = schema["$defs"][grouping_def]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{grouping_def}: expected a properties object"));
+        reported.extend(grouping_properties.keys().map(String::as_str));
+
+        for field in resolution_overrides_fields {
+            if EXCLUDED.contains(&field) {
+                assert!(
+                    !reported.contains(field),
+                    "{field}: excluded field must not also appear in Overrides"
+                );
+                continue;
+            }
+            let reported_name = RENAMED
+                .iter()
+                .find_map(|&(from, to)| (from == field).then_some(to))
+                .unwrap_or(field);
+            assert!(
+                reported.contains(reported_name),
+                "{field}: ResolutionOverrides field is neither reported by Overrides (as \
+                 {reported_name:?}) nor on the EXCLUDED allowlist, add it to one"
+            );
+        }
+    }
+
+    /// The closed key set depends on `Ecosystem` variants carrying no doc
+    /// comments (see `src/types.rs`); a `///` there silently reverts the
+    /// map to open `additionalProperties`. This pins the shape.
+    #[cfg(feature = "schema")]
+    #[test]
+    fn pm_by_ecosystem_schema_keys_stay_closed() {
+        let schema = serde_json::to_value(schemars::schema_for!(super::Overrides))
+            .expect("Overrides schema should serialize");
+        let map_schema = &schema["properties"]["pm_by_ecosystem"];
+
+        assert_eq!(
+            map_schema["additionalProperties"],
+            serde_json::json!(false),
+            "pm_by_ecosystem must reject unknown keys"
+        );
+        let keys: Vec<&str> = map_schema["properties"]
+            .as_object()
+            .expect("pm_by_ecosystem must enumerate its keys")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut expected: Vec<&str> = Ecosystem::ALL.iter().map(|eco| eco.label()).collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
     }
 }

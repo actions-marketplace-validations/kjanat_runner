@@ -1,4 +1,4 @@
-//! Policy parsing — `FallbackPolicy`, `MismatchPolicy`, `FailurePolicy`,
+//! Policy parsing, `FallbackPolicy`, `MismatchPolicy`, `FailurePolicy`,
 //! plus the `[task_runner].prefer` list and the shared `RUNNER_*` env
 //! parsers.
 //!
@@ -9,11 +9,12 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 
-use super::types::{ExplainSource, FallbackPolicy, MismatchPolicy};
+use super::types::{CollisionPolicy, ExplainSource, FallbackPolicy, MismatchPolicy, TaskVerbosity};
 use super::{ResolveError, join_labels};
 use crate::chain::FailurePolicy;
-use crate::config::LoadedConfig;
-use crate::types::{PackageManager, TaskRunner, TaskSource};
+use crate::config::{LoadedConfig, TaskSpec, VerbosityConfig};
+use crate::tool::{QuietLevel, Stream};
+use crate::types::{JsRuntime, PackageManager, TaskRunner, TaskSource};
 
 /// Treat any env-var value as truthy unless it's empty, `"0"`, or a
 /// case-insensitive variant of `false` / `no` / `off`.
@@ -21,26 +22,33 @@ use crate::types::{PackageManager, TaskRunner, TaskSource};
 /// Surrounding whitespace is stripped first so a trailing newline (the
 /// shell-export pattern `RUNNER_EXPLAIN=$VAR \n …`) doesn't accidentally
 /// flip an explicit "off" into truthy. Without the case-insensitive
-/// compare, `RUNNER_EXPLAIN=FALSE` would silently enable the trace —
+/// compare, `RUNNER_EXPLAIN=FALSE` would silently enable the trace,
 /// the opposite of what the user clearly meant.
 pub(super) fn is_env_truthy(raw: &str) -> bool {
     let v = raw.trim();
     !v.is_empty()
-        && v != "0"
-        && !v.eq_ignore_ascii_case("false")
-        && !v.eq_ignore_ascii_case("no")
-        && !v.eq_ignore_ascii_case("off")
+        && !ENV_BOOL_FALSY
+            .iter()
+            .any(|token| v.eq_ignore_ascii_case(token))
 }
 
+/// The boolean env-var token vocabulary, shared by [`is_env_truthy`]
+/// (falsy check) and the lenient validator in `overrides.rs`
+/// (recognized = falsy ∪ truthy) so the two can't drift: a token one
+/// side treats as boolean but the other warns about would be a bug.
+pub(super) const ENV_BOOL_FALSY: &[&str] = &["0", "false", "no", "off"];
+pub(super) const ENV_BOOL_TRUTHY: &[&str] = &["1", "true", "yes", "on"];
+
 pub(super) fn parse_fallback_label(raw: &str) -> Result<FallbackPolicy> {
-    match raw {
-        "probe" => Ok(FallbackPolicy::Probe),
-        "npm" => Ok(FallbackPolicy::Npm),
-        "error" => Ok(FallbackPolicy::Error),
-        other => Err(anyhow!(
-            "unknown fallback policy {other:?}; expected one of probe, npm, error",
-        )),
-    }
+    FallbackPolicy::ALL
+        .into_iter()
+        .find(|policy| policy.label() == raw)
+        .ok_or_else(|| {
+            anyhow!(
+                "unknown fallback policy {raw:?}; expected one of {}",
+                join_labels(FallbackPolicy::ALL.iter().map(|p| p.label())),
+            )
+        })
 }
 
 pub(super) fn resolve_fallback_policy(
@@ -112,8 +120,8 @@ pub(super) fn parse_prefer_runners(config: Option<&LoadedConfig>) -> Result<Vec<
 ///    `uv`, …) → its [`PackageManager::owned_task_sources`] (`bun` →
 ///    `package.json`; `deno` → `deno.json` then `package.json`),
 /// 2. a **task runner** (`turbo`, `make`, `just`, `task`, `mise`, `bacon`) →
-///    its [`TaskRunner::task_source`] (`nx` resolves to nothing — it has no
-///    extractable source — which is recognized but contributes no source),
+///    its [`TaskRunner::task_source`] (`nx` resolves to nothing; it has no
+///    extractable source, which is recognized but contributes no source),
 /// 3. a **source name** (`package.json`, `pyproject.toml`, …) via
 ///    [`TaskSource::from_label`].
 ///
@@ -170,10 +178,13 @@ pub(super) fn parse_tasks_prefer(config: Option<&LoadedConfig>) -> Result<Vec<Ta
     Ok(out)
 }
 
-/// Parse `[tasks].overrides` into per-task source pins (task name → preferred
-/// [`TaskSource`]s, most-native first). Empty/missing → empty map. A label that
-/// names no task source (e.g. `nx`) is rejected here — a pin must be
-/// actionable, unlike a `prefer` entry which may legitimately rank nothing.
+/// Parse per-task source pins (task name → preferred [`TaskSource`]s,
+/// most-native first) from both the legacy `[tasks].overrides` map and the
+/// `runner` field of a `[tasks.<name>]` entry. Empty/missing → empty map. A
+/// label that names no task source (e.g. `nx`) is rejected here: a pin must be
+/// actionable, unlike a `prefer` entry which may legitimately rank nothing. A
+/// `[tasks.<name>] runner = …` entry wins over a legacy `overrides` pin for the
+/// same task.
 pub(super) fn parse_tasks_overrides(
     config: Option<&LoadedConfig>,
 ) -> Result<BTreeMap<String, Vec<TaskSource>>> {
@@ -191,18 +202,151 @@ pub(super) fn parse_tasks_overrides(
         }
         out.insert(task.clone(), sources);
     }
+    // The Cargo-`[dependencies]`-style per-task map. A bare string entry
+    // (`build = "turbo"`) or a table's `runner` field pins the source, and
+    // supersedes any legacy `overrides` pin for the same task.
+    for (task, spec) in &loaded.config.tasks.tasks {
+        let label = match spec {
+            TaskSpec::Pin(label) => Some(label.as_str()),
+            TaskSpec::Settings(settings) => settings.runner.as_deref(),
+        };
+        let Some(label) = label.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let sources =
+            resolve_source_label(label).map_err(|e| anyhow!("[tasks.{task}] runner: {e}"))?;
+        if sources.is_empty() {
+            return Err(anyhow!(
+                "[tasks.{task}] runner: {label:?} names no task source to pin to",
+            ));
+        }
+        out.insert(task.clone(), sources);
+    }
     Ok(out)
 }
 
-pub(super) fn parse_mismatch_label(raw: &str) -> Result<MismatchPolicy> {
-    match raw {
-        "warn" => Ok(MismatchPolicy::Warn),
-        "error" => Ok(MismatchPolicy::Error),
-        "ignore" => Ok(MismatchPolicy::Ignore),
-        other => Err(anyhow!(
-            "unknown on-mismatch policy {other:?}; expected one of warn, error, ignore",
-        )),
+/// Parse per-task verbosity partials from `[tasks.<name>].verbosity` (the table
+/// form only; a bare-string task entry is a source pin, not verbosity). Each
+/// partial names zero or more of the two axes; the missing axis is inherited
+/// from the global CLI/env level/stream at dispatch. Empty/missing → empty map.
+pub(super) fn parse_tasks_verbosity(
+    config: Option<&LoadedConfig>,
+) -> Result<BTreeMap<String, TaskVerbosity>> {
+    let Some(loaded) = config else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (task, spec) in &loaded.config.tasks.tasks {
+        let TaskSpec::Settings(settings) = spec else {
+            continue;
+        };
+        let Some(verbosity) = &settings.verbosity else {
+            continue;
+        };
+        let (level, stream) = match verbosity {
+            VerbosityConfig::Level(raw) => (Some(parse_quiet_level_label(task, raw)?), None),
+            VerbosityConfig::Table(table) => {
+                let level = table
+                    .level
+                    .as_deref()
+                    .map(|raw| parse_quiet_level_label(task, raw))
+                    .transpose()?;
+                let stream = table
+                    .stream
+                    .as_deref()
+                    .map(|raw| parse_host_stream_for_task(task, raw))
+                    .transpose()?;
+                (level, stream)
+            }
+        };
+        if level.is_some() || stream.is_some() {
+            out.insert(task.clone(), TaskVerbosity { level, stream });
+        }
     }
+    Ok(out)
+}
+
+/// Parse a `RUNNER_QUIET` env value: a numeric level (`0..3`, saturating) or a
+/// truthy/falsy boolean word (truthy → level 1, falsy → level 0). `None` for
+/// anything unrecognized so the lenient path can warn.
+pub(super) fn parse_quiet_env(raw: &str) -> Option<QuietLevel> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return Some(QuietLevel::Off);
+    }
+    // Parse wide, then saturate: `from_count` already caps `>= 3` at the floor,
+    // so `RUNNER_QUIET=999` resolves to the quietest level rather than falling
+    // through to the word checks and reading as invalid.
+    if let Ok(n) = v.parse::<u64>() {
+        return Some(QuietLevel::from_count(u8::try_from(n).unwrap_or(u8::MAX)));
+    }
+    if ENV_BOOL_TRUTHY.iter().any(|t| v.eq_ignore_ascii_case(t)) {
+        return Some(QuietLevel::Quiet);
+    }
+    if ENV_BOOL_FALSY.iter().any(|t| v.eq_ignore_ascii_case(t)) {
+        return Some(QuietLevel::Off);
+    }
+    None
+}
+
+/// Parse a host-stream label (`inherit` | `stderr`), for `--host-stream` and
+/// `RUNNER_HOST_STREAM`.
+pub(super) fn parse_host_stream_label(raw: &str) -> Result<Stream> {
+    Stream::from_label(raw).ok_or_else(|| {
+        anyhow!(
+            "unknown host-stream {raw:?}; expected one of {}",
+            join_labels(Stream::ALL.iter().map(|s| s.label())),
+        )
+    })
+}
+
+/// Parse a `--runtime` / `RUNNER_RUNTIME` / `[runtime].js` label.
+pub(super) fn parse_runtime_label(raw: &str) -> Result<JsRuntime> {
+    JsRuntime::from_label(raw).ok_or_else(|| {
+        anyhow!(
+            "unknown runtime {raw:?}; expected one of {}",
+            join_labels(JsRuntime::all().iter().map(|r| r.label())),
+        )
+    })
+}
+
+/// Parse a `[tasks.<name>].verbosity` level label, error-prefixed with the task.
+fn parse_quiet_level_label(task: &str, raw: &str) -> Result<QuietLevel> {
+    QuietLevel::from_label(raw).ok_or_else(|| {
+        anyhow!(
+            "[tasks.{task}] verbosity level {raw:?}; expected one of {}",
+            join_labels(QuietLevel::ALL.iter().map(|l| l.label())),
+        )
+    })
+}
+
+/// Parse a `[tasks.<name>].verbosity` stream label, error-prefixed with the task.
+fn parse_host_stream_for_task(task: &str, raw: &str) -> Result<Stream> {
+    parse_host_stream_label(raw).map_err(|e| anyhow!("[tasks.{task}] {e}"))
+}
+
+pub(super) fn parse_mismatch_label(raw: &str) -> Result<MismatchPolicy> {
+    MismatchPolicy::ALL
+        .into_iter()
+        .find(|policy| policy.label() == raw)
+        .ok_or_else(|| {
+            anyhow!(
+                "unknown on-mismatch policy {raw:?}; expected one of {}",
+                join_labels(MismatchPolicy::ALL.iter().map(|p| p.label())),
+            )
+        })
+}
+
+pub(super) fn parse_collision_label(raw: &str) -> Result<CollisionPolicy> {
+    CollisionPolicy::ALL
+        .into_iter()
+        .find(|policy| policy.label() == raw)
+        .ok_or_else(|| {
+            anyhow!(
+                "unknown on-collision policy {raw:?}; expected one of {}",
+                join_labels(CollisionPolicy::ALL.iter().map(|p| p.label())),
+            )
+        })
 }
 
 pub(super) fn resolve_mismatch_policy(
@@ -232,13 +376,17 @@ pub(super) fn resolve_mismatch_policy(
 
 /// Resolve a chain failure policy from CLI/env/config sources.
 ///
-/// `keep_going` and `kill_on_fail` are independent bool layers — CLI flag
+/// `keep_going` and `kill_on_fail` are independent bool layers: CLI flag
 /// presence beats env (explicit either polarity) beats `[chain]` config
 /// beats `false`. The env layer is presence-authoritative: an explicit
 /// `RUNNER_KEEP_GOING=0` overrides `[chain].keep_going = true` in config.
-/// The two layers are combined into a `FailurePolicy` and validated for
-/// mutual exclusion: both true at any source or after layering returns
-/// `ResolveError::ConflictingFailurePolicy`.
+///
+/// Mutual exclusion is checked per layer (both knobs true at one source
+/// is a `ResolveError::ConflictingFailurePolicy`), but *across* layers
+/// the stronger source wins the whole policy: `-k` on the command line
+/// beats a `[chain] kill_on_fail = true` in config rather than
+/// colliding with it; otherwise a config-pinned polarity would be
+/// uncancellable from the CLI, contradicting CLI > env > config.
 pub(super) fn resolve_failure_policy(
     keep_going: ExplainSource<'_>,
     kill_on_fail: ExplainSource<'_>,
@@ -255,25 +403,56 @@ pub(super) fn resolve_failure_policy(
         return Err(ResolveError::ConflictingFailurePolicy { source }.into());
     }
 
-    let keep = resolve_chain_bool(
+    let keep = chain_bool_layer(
         keep_going.cli,
         keep_env,
         config.and_then(|c| c.config.chain.keep_going),
     );
-    let kill = resolve_chain_bool(
+    let kill = chain_bool_layer(
         kill_on_fail.cli,
         kill_env,
         config.and_then(|c| c.config.chain.kill_on_fail),
     );
 
     match (keep, kill) {
-        (false, false) => Ok(FailurePolicy::FailFast),
-        (true, false) => Ok(FailurePolicy::KeepGoing),
-        (false, true) => Ok(FailurePolicy::KillOnFail),
-        (true, true) => Err(ResolveError::ConflictingFailurePolicy {
-            source: "cross-source",
-        }
-        .into()),
+        (None, None) => Ok(FailurePolicy::FailFast),
+        (Some(_), None) => Ok(FailurePolicy::KeepGoing),
+        (None, Some(_)) => Ok(FailurePolicy::KillOnFail),
+        (Some(keep_layer), Some(kill_layer)) => match keep_layer.cmp(&kill_layer) {
+            std::cmp::Ordering::Greater => Ok(FailurePolicy::KeepGoing),
+            std::cmp::Ordering::Less => Ok(FailurePolicy::KillOnFail),
+            // Same layer with both true is caught by
+            // `single_source_conflict` above; keep the error as a
+            // defensive backstop rather than an unreachable panic.
+            std::cmp::Ordering::Equal => Err(ResolveError::ConflictingFailurePolicy {
+                source: "cross-source",
+            }
+            .into()),
+        },
+    }
+}
+
+/// Precedence rank of the layers a chain bool can be set on. Order is
+/// the override chain: CLI > env > config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ChainBoolLayer {
+    Config,
+    Env,
+    Cli,
+}
+
+/// The highest-precedence layer that turns a chain knob ON, or `None`
+/// when no layer does. An explicit env falsy (`RUNNER_*=0`) shadows a
+/// config `true` below it, presence-authoritative, matching
+/// [`parse_env_bool`].
+fn chain_bool_layer(cli: bool, env: Option<bool>, config: Option<bool>) -> Option<ChainBoolLayer> {
+    if cli {
+        return Some(ChainBoolLayer::Cli);
+    }
+    match env {
+        Some(true) => Some(ChainBoolLayer::Env),
+        Some(false) => None,
+        None => (config == Some(true)).then_some(ChainBoolLayer::Config),
     }
 }
 
@@ -286,19 +465,6 @@ pub(super) fn resolve_failure_policy(
 fn parse_env_bool(env: Option<&str>) -> Option<bool> {
     let raw = env.map(str::trim).filter(|s| !s.is_empty())?;
     Some(is_env_truthy(raw))
-}
-
-/// Layered bool resolution: CLI flag > env (explicit either polarity) >
-/// config explicit > false. Env's authority is by *presence*, not just
-/// truthiness — `Some(false)` from env overrides config.
-fn resolve_chain_bool(cli: bool, env: Option<bool>, config: Option<bool>) -> bool {
-    if cli {
-        return true;
-    }
-    if let Some(value) = env {
-        return value;
-    }
-    config.unwrap_or(false)
 }
 
 /// If `keep_going` and `kill_on_fail` are both set true *within the same

@@ -1,4 +1,4 @@
-//! `runner.toml` — project-level configuration.
+//! `runner.toml`, project-level configuration.
 //!
 //! The file lives at the project root. The resolver reads it as step 4 of
 //! the precedence chain (after CLI flags and environment variables, before
@@ -49,69 +49,14 @@ pub(crate) const CONFIG_FILENAME: &str = "runner.toml";
 /// precedence first: the directory itself (`""`) and its `.config/` subdir.
 pub(crate) const CONFIG_DIRS: [&str; 2] = ["", ".config"];
 
-/// Starter `runner.toml` scaffolded by `runner config init`. Every knob is
-/// present, set to its built-in default, and commented out — uncommenting a
-/// line is the only edit needed to override it. Keep in sync with the
-/// section structs below; `config init` is the most discoverable docs we
-/// ship, so a missing knob here is effectively an undocumented feature.
-pub(crate) const INIT_TEMPLATE: &str = r#"# runner.toml — project task-runner configuration.
-# Docs: https://runner.kjanat.dev
-#
-# Every key below shows its built-in default and is commented out. Uncomment
-# and edit the ones you want to pin. Precedence, highest first:
-#   CLI flags  >  RUNNER_* env vars  >  this file  >  manifest declarations.
-
-# Force the package manager per ecosystem, overriding lockfile detection.
-[pm]
-# node = "pnpm"          # npm | pnpm | yarn | bun | deno
-# python = "uv"          # uv | poetry | pipenv
-
-# Persistent preference for which source runs an ambiguous task name (a name
-# that exists under more than one source — e.g. a package.json script AND a
-# turbo task). Labels are runner names, package-manager names (bun, npm, ...),
-# or source names (package.json). Rank-only: unlisted sources still run.
-[tasks]
-# prefer = ["turbo", "bun"]                      # global order: turbo, then package.json (bun)
-# overrides = { dev = "bun", build = "turbo" }   # per-task pins beat the order
-
-# Deprecated — use [tasks] above. Legacy ranked allow-list of task runners that
-# also *restricts* candidates (a same-named task under an unlisted runner is
-# rejected). Still honored for existing configs; prints a deprecation warning.
-[task_runner]
-# prefer = ["just", "turbo"]   # turbo, nx, make, just, task, mise, bacon
-
-# Restrict which detected package managers `runner install` runs. Empty/absent
-# installs every detected PM. Overridden by RUNNER_INSTALL_PMS (comma-separated).
-# `scripts` controls install-time lifecycle scripts: "deny" skips them where the
-# PM allows it (npm/yarn/pnpm/bun/composer; deno already denies); "allow" forces
-# them on where the PM can express it (npm/yarn-berry/deno). bun and pnpm (>=10)
-# deny fine but can't force scripts on: their dependency build scripts are gated
-# by a manifest allowlist runner won't touch, so only "allow" warns there.
-# Overridden by RUNNER_INSTALL_SCRIPTS, then the --no-scripts / --scripts flags.
-[install]
-# pms = ["bun"]                # only install with these; each must be detected
-# scripts = "deny"             # deny | allow  (absent = each PM's own default)
-
-# Resolver policy knobs.
-[resolution]
-# fallback = "probe"     # probe (PATH probe) | npm (legacy) | error
-# on_mismatch = "warn"   # warn | error (exit 2) | ignore  (manifest vs lockfile)
-
-# Failure policy for `-s`/`-p` task chains and `install <tasks>`.
-# keep_going and kill_on_fail are mutually exclusive — setting both is an error.
-[chain]
-# keep_going = false     # run every task despite failures (same as -k)
-# kill_on_fail = false   # parallel: kill siblings on first failure (same as -K)
-
-# GitHub Actions output grouping. Both keys take effect only under Actions.
-[github]
-# group_output = true    # wrap each task's output in a collapsible ::group::
-# group_parallel = true  # buffer parallel tasks, print each as one block
-
-# Parallel (`-p`) output presentation outside GitHub Actions.
-[parallel]
-# grouped = false        # buffer + print each task as one block on completion
-"#;
+/// Starter `runner.toml` scaffolded by `runner config init`. Generated from
+/// [`RunnerConfig`]'s schemars metadata (section/field doc comments) plus a
+/// small hand-picked value/hint table, see
+/// `cmd::schema::render_init_template`, so a field can't silently ship
+/// without scaffold coverage. Regenerate with `just gen-schema` after
+/// changing a section struct; a drift-guard test enforces this file stays
+/// in sync.
+pub(crate) const INIT_TEMPLATE: &str = include_str!("../schemas/runner.init.toml");
 
 /// Parsed `runner.toml` content plus the absolute path it was loaded from.
 #[derive(Debug, Clone)]
@@ -135,34 +80,65 @@ pub(crate) struct LoadedConfig {
     schemars(deny_unknown_fields)
 )]
 pub(crate) struct RunnerConfig {
-    /// `[pm]` — per-ecosystem package-manager overrides.
+    /// `[pm]`, per-ecosystem package-manager overrides.
     #[serde(default)]
     pub pm: PmSection,
-    /// `[task_runner]` — task-runner preferences. Deprecated; superseded
-    /// by [`Self::tasks`].
-    #[serde(default, rename = "task_runner")]
-    pub task_runner: TaskRunnerSection,
-    /// `[tasks]` — persistent task-source preference (global order + per-task pins).
+    /// `[tasks]`, persistent task-source preference (global order + per-task pins).
     #[serde(default)]
     pub tasks: TasksSection,
-    /// `[resolution]` — resolver-policy knobs.
-    #[serde(default)]
-    pub resolution: ResolutionSection,
-    /// `[chain]` — failure policy for multi-task chains.
-    #[serde(default)]
-    pub chain: ChainSection,
-    /// `[github]` — GitHub Actions integration (output grouping).
-    #[serde(default)]
-    pub github: GitHubSection,
-    /// `[parallel]` — presentation of parallel (`-p`) chain output.
-    #[serde(default)]
-    pub parallel: ParallelSection,
-    /// `[install]` — restrict which detected PMs `runner install` runs.
+    /// `[task_runner]`, task-runner preferences. Deprecated; superseded
+    /// by [`Self::tasks`].
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "`[task_runner]`, task-runner preferences. Deprecated; \
+                                superseded by `[tasks]`.")
+    )]
+    #[serde(default, rename = "task_runner")]
+    pub task_runner: TaskRunnerSection,
+    /// `[install]`, restrict which detected PMs `runner install` runs.
     #[serde(default)]
     pub install: InstallSection,
+    /// `[resolution]`, resolver-policy knobs.
+    #[serde(default)]
+    pub resolution: ResolutionSection,
+    /// `[chain]`, failure policy for multi-task chains.
+    #[serde(default)]
+    pub chain: ChainSection,
+    /// `[github]`, GitHub Actions integration (output grouping).
+    #[serde(default)]
+    pub github: GitHubSection,
+    /// `[parallel]`, presentation of parallel (`-p`) chain output.
+    #[serde(default)]
+    pub parallel: ParallelSection,
+    /// `[runtime]`, which JS runtime executes tasks and local files.
+    #[serde(default)]
+    pub runtime: RuntimeSection,
 }
 
-/// `[install]` section — restrict which detected package managers
+/// `[runtime]` section, which JS runtime a task's process tree runs on.
+///
+/// Separate from `[pm]`: the package manager decides who installs and who
+/// invokes the script, the runtime decides what the script and the binaries
+/// it shells out to execute on. Overridden by `--runtime` / `RUNNER_RUNTIME`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(deny_unknown_fields)
+)]
+pub(crate) struct RuntimeSection {
+    /// JavaScript runtime: `node`, `bun`, or `deno`. Absent leaves the
+    /// runtime to the detected package manager, the behaviour before this
+    /// key existed.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(extend("enum" = ["node", "bun", "deno", null]))
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js: Option<String>,
+}
+
+/// `[install]` section, restrict which detected package managers
 /// `runner install` runs with. Absent or empty installs every detected
 /// PM (the default). Overridden by `RUNNER_INSTALL_PMS`.
 ///
@@ -201,15 +177,28 @@ pub(crate) struct InstallSection {
         schemars(extend("enum" = ["deny", "allow", null]))
     )]
     pub scripts: Option<String>,
+
+    /// What to do when two or more package managers in the install set write
+    /// the same directory (a node PM plus a `nodeModulesDir`-enabled Deno both
+    /// materializing `node_modules/`). `"resolve"` (the default) installs with
+    /// one writer per directory and shadows the rest, the way a duplicate task
+    /// name resolves to one source; listing several writers in `pms` is consent
+    /// and runs them all, serialized over the shared tree. `"error"` refuses to
+    /// pick and fails instead. Overridden by `RUNNER_INSTALL_ON_COLLISION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(extend("enum" = ["resolve", "error", null]))
+    )]
+    pub on_collision: Option<String>,
 }
 
-/// `[chain]` section — failure policy for `run -s/-p` chains and
+/// `[chain]` section, failure policy for `run -s/-p` chains and
 /// `runner install <tasks>`.
-///
-/// `Option<bool>` rather than `bool` so the resolver can distinguish
-/// "user explicitly set false" from "user didn't say": env-overrides-
-/// config layering means `[chain].keep_going = false` plus
-/// `RUNNER_KEEP_GOING=1` resolves to `true`.
+// Fields are `Option<bool>` rather than `bool` so the resolver can
+// distinguish "user explicitly set false" from "user didn't say":
+// env-overrides-config layering means `[chain].keep_going = false` plus
+// `RUNNER_KEEP_GOING=1` resolves to `true`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[cfg_attr(
     feature = "schema",
@@ -234,7 +223,7 @@ pub(crate) struct ChainSection {
     pub keep_going: Option<bool>,
 
     /// Parallel only: terminate sibling tasks immediately on first
-    /// failure (forcible kill, not graceful shutdown — uncatchable on
+    /// failure (forcible kill, not graceful shutdown, uncatchable on
     /// Unix). Mutually exclusive with `keep_going`. Equivalent to
     /// `--kill-on-fail` / `RUNNER_KILL_ON_FAIL`. Ignored in sequential
     /// contexts.
@@ -242,7 +231,7 @@ pub(crate) struct ChainSection {
     pub kill_on_fail: Option<bool>,
 }
 
-/// `[github]` section — GitHub Actions integration. Both knobs only take
+/// `[github]` section, GitHub Actions integration. Both knobs only take
 /// effect under GitHub Actions (gated at the call site by
 /// `actions_rs::env::is_github_actions`); in a normal terminal nothing here
 /// changes behavior.
@@ -253,9 +242,22 @@ pub(crate) struct ChainSection {
     schemars(deny_unknown_fields)
 )]
 pub(crate) struct GitHubSection {
-    /// Wrap task output in `runner: <task>` groups under GitHub Actions.
-    /// Defaults to `true`; set `false` to restore the old ungrouped output,
-    /// including the live `[task]`-prefixed muxer for parallel runs.
+    /// Wrap task output in `runner: <task>` groups under GitHub Actions, and
+    /// annotate each failed chain task in the Annotations panel. Defaults to
+    /// `true`; set `false` to restore the old undecorated output, including
+    /// the live `[task]`-prefixed muxer for parallel runs. `--quiet`
+    /// suppresses both independently, since workflow commands are written to
+    /// stdout and would otherwise reach a caller parsing it.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Wrap task output in `runner: <task>` groups under GitHub Actions, and \
+                           annotate each failed chain task in the Annotations panel. Defaults to \
+                           `true`; set `false` to restore the old undecorated output, including \
+                           the live `[task]`-prefixed muxer for parallel runs. `--quiet` \
+                           suppresses both independently."
+        )
+    )]
     #[serde(default = "default_group_output")]
     pub group_output: bool,
 
@@ -265,6 +267,15 @@ pub(crate) struct GitHubSection {
     /// [`Self::group_output`] is also true. The non-CI equivalent is
     /// `[parallel].grouped` (default `false`), so CI and local diverge unless
     /// you set them to match.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Under GitHub Actions, group parallel (`-p`) output: buffer each task \
+                           and print it as one block on completion instead of interleaving lines \
+                           live. Defaults to `true`, but only when `group_output` is also true. \
+                           The non-CI equivalent is `[parallel].grouped` (default `false`)."
+        )
+    )]
     #[serde(default = "default_github_group_parallel")]
     pub group_parallel: bool,
 }
@@ -290,9 +301,9 @@ const fn default_github_group_parallel() -> bool {
     true
 }
 
-/// `[parallel]` section — how parallel (`-p`) chains present their output
+/// `[parallel]` section, how parallel (`-p`) chains present their output
 /// **outside** GitHub Actions. (Under GitHub Actions, see
-/// [`GitHubSection::group_parallel`].)
+/// `[github].group_parallel` instead.)
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[cfg_attr(
     feature = "schema",
@@ -301,7 +312,7 @@ const fn default_github_group_parallel() -> bool {
 )]
 pub(crate) struct ParallelSection {
     /// Buffer each parallel task's output and print it as one contiguous
-    /// block the moment that task finishes (completion order — first done,
+    /// block the moment that task finishes (completion order, first done,
     /// first shown), instead of interleaving prefixed lines live. Defaults to
     /// `false` (the live `[task]`-prefixed muxer); set `true` to group even in
     /// a plain terminal, where a colored header delimits each block.
@@ -309,7 +320,7 @@ pub(crate) struct ParallelSection {
     pub grouped: bool,
 }
 
-/// `[pm]` section — per-ecosystem package manager overrides.
+/// `[pm]` section, per-ecosystem package manager overrides.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[cfg_attr(
     feature = "schema",
@@ -335,12 +346,11 @@ pub(crate) struct PmSection {
     pub python: Option<String>,
 }
 
-/// `[task_runner]` section — **deprecated**. Use [`TasksSection`] (`[tasks]`)
-/// instead.
+/// `[task_runner]` section, **deprecated**. Use `[tasks]` instead.
 ///
 /// Kept for backward compatibility: existing `[task_runner].prefer` files
 /// keep working (and emit a deprecation warning), but `[tasks].prefer` is the
-/// supported successor — rank-only and able to name package managers, not just
+/// supported successor, rank-only and able to name package managers, not just
 /// task runners.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[cfg_attr(
@@ -349,7 +359,7 @@ pub(crate) struct PmSection {
     schemars(deny_unknown_fields, extend("deprecated" = true))
 )]
 pub(crate) struct TaskRunnerSection {
-    /// **Deprecated — use `[tasks].prefer` instead** (rank-only, and accepts
+    /// **Deprecated, use `[tasks].prefer` instead** (rank-only, and accepts
     /// package managers like `bun`, not just task runners). Migration:
     /// `[task_runner].prefer = ["turbo"]` → `[tasks].prefer = ["turbo"]`.
     ///
@@ -362,23 +372,29 @@ pub(crate) struct TaskRunnerSection {
     pub prefer: Vec<String>,
 }
 
-/// `[tasks]` section — persistent task-source preference for ambiguous task
-/// names (a name that exists under more than one source, e.g. a `package.json`
-/// script *and* a `turbo` task).
+/// `[tasks]` section, per-task configuration keyed by task name, plus the two
+/// reserved cross-task knobs `prefer` and `overrides`.
 ///
-/// Both knobs speak the same label vocabulary: a label is a task runner
-/// (`turbo`, `make`, …), a package manager (`bun`, `npm`, `pnpm`, `yarn`,
-/// `deno`, …), or a source name (`package.json`, `deno`, …). Package-manager
-/// labels map to the script source they run (`bun` → `package.json`).
-/// Selection here is **rank-only**: it never hard-rejects an unlisted source,
-/// it only reorders. An explicit CLI qualifier (`package.json:test`),
-/// `--runner`, or `--pm`/`RUNNER_PM` still outranks these file settings.
+/// A task entry works like a crate under Cargo's `[dependencies]`: the key is
+/// the task name and the value is either a **string** shorthand for the task's
+/// source/runner pin (`build = "turbo"`) or a **table** of per-task settings
+/// (`build = { runner = "turbo", verbosity = "quiet" }`, or a `[tasks.build]`
+/// sub-table). `prefer` (global rank) and `overrides` (legacy per-task pin map,
+/// superseded by a task entry's `runner`) are reserved names, so a task literally
+/// called `prefer` or `overrides` cannot use the map form.
+///
+/// The pin vocabulary is shared: a label is a task runner (`turbo`, `make`, …),
+/// a package manager (`bun`, `npm`, `pnpm`, `yarn`, `deno`, …), or a source
+/// name (`package.json`, `deno`, …). Package-manager labels map to the script
+/// source they run (`bun` → `package.json`). Selection is **rank-only**: it
+/// never hard-rejects an unlisted source, only reorders. An explicit CLI
+/// qualifier (`package.json:test`), `--runner`, or `--pm`/`RUNNER_PM` still
+/// outranks these file settings.
+// No `schemars(deny_unknown_fields)`: the flattened `tasks` map makes this an
+// open object (task-name keys become `additionalProperties`), which is
+// mutually exclusive with denying unknown fields.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[cfg_attr(
-    feature = "schema",
-    derive(schemars::JsonSchema),
-    schemars(deny_unknown_fields)
-)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub(crate) struct TasksSection {
     /// Global tie-break order for ambiguous task names, highest priority
     /// first. Listed sources win over unlisted ones (which still run as
@@ -386,14 +402,134 @@ pub(crate) struct TasksSection {
     /// `turbo` task win, then a `package.json` script, then everything else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefer: Vec<String>,
-    /// Per-task pins that override [`Self::prefer`] for specific names:
-    /// `overrides = { dev = "bun", build = "turbo" }`. A pin to a source the
-    /// task doesn't have falls through to the normal ranking (no hard error).
+    /// **Legacy** per-task source pins that override [`Self::prefer`] for
+    /// specific names: `overrides = { dev = "bun", build = "turbo" }`. Superseded
+    /// by a task entry's `runner` field (`[tasks.build] runner = "turbo"`), which
+    /// carries the same meaning; both are honored and merged (a task entry wins
+    /// on conflict). A pin to a source the task doesn't have falls through to the
+    /// normal ranking (no hard error).
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Legacy per-task pins that override `prefer` for specific names: \
+                           `overrides = { dev = \"bun\", build = \"turbo\" }`. Superseded by a \
+                           task entry's `runner` field. A pin to a source the task doesn't have \
+                           falls through to the normal ranking (no hard error)."
+        )
+    )]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, String>,
+    /// Per-task settings keyed by task name (the Cargo-`[dependencies]`-style
+    /// map). Reserved keys `prefer`/`overrides` are captured by the fields above;
+    /// every other key under `[tasks]` is a task entry.
+    #[serde(flatten)]
+    pub tasks: BTreeMap<String, TaskSpec>,
 }
 
-/// `[resolution]` section — resolver policy knobs.
+impl TasksSection {
+    /// True when this `[tasks]` section carries a signal that supersedes the
+    /// deprecated, *restrictive* `[task_runner].prefer` list: a global `prefer`
+    /// rank, a legacy `overrides` pin, or a task entry that contributes a
+    /// **source pin** (a bare-string [`TaskSpec::Pin`] or a table with a
+    /// `runner` field).
+    ///
+    /// A verbosity-only task entry (`[tasks.build] verbosity = "quiet"`) names
+    /// no source, so it deliberately does *not* count — otherwise adding a
+    /// per-task verbosity knob would silently drop a user's legacy runner
+    /// restriction (they resolve on entirely separate axes). Judged on the raw
+    /// fields, not the parsed result: a recognized-but-source-less label like
+    /// `"nx"` still counts as a pin here, matching `parse_tasks_overrides`.
+    pub(crate) fn supersedes_legacy_prefer(&self) -> bool {
+        !self.prefer.is_empty()
+            || !self.overrides.is_empty()
+            || self.tasks.values().any(|spec| match spec {
+                TaskSpec::Pin(label) => !label.trim().is_empty(),
+                TaskSpec::Settings(settings) => settings
+                    .runner
+                    .as_deref()
+                    .is_some_and(|runner| !runner.trim().is_empty()),
+            })
+    }
+}
+
+/// A single `[tasks]` entry, addressed by task name the way a crate is addressed
+/// under Cargo's `[dependencies]`: either a bare **string** (shorthand for the
+/// task's source/runner pin, e.g. `build = "turbo"`) or a **table** of per-task
+/// settings (`build = { runner = "turbo", verbosity = "quiet" }`, or a
+/// `[tasks.build]` sub-table).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub(crate) enum TaskSpec {
+    /// Shorthand: `build = "turbo"` pins the task's source/runner. Equivalent to
+    /// `{ runner = "turbo" }`.
+    Pin(String),
+    /// Full form: a table of per-task settings.
+    Settings(TaskSettings),
+}
+
+/// The table form of a [`TaskSpec`]: individual per-task settings, each merged
+/// over the built-in defaults so a partial table only overrides what it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(deny_unknown_fields)
+)]
+pub(crate) struct TaskSettings {
+    /// Source/runner pin for this task, same meaning as a legacy
+    /// [`TasksSection::overrides`] entry (a runner, package manager, or source
+    /// label). A pin the task doesn't have falls through to the normal ranking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// Per-task verbosity, deep-merged over the built-in default and layered
+    /// under env/CLI. String shorthand (`"quiet"`) or a `{ level, stream }`
+    /// table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<VerbosityConfig>,
+}
+
+/// Verbosity intent as written in config: a bare level name (`verbosity =
+/// "quiet"`) or a `{ level, stream }` table. String-or-table, the same
+/// Cargo-`[dependencies]` shape as [`TaskSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub(crate) enum VerbosityConfig {
+    /// `verbosity = "quiet"` — sets the level, leaves stream at its default.
+    Level(String),
+    /// `verbosity = { level = "quiet", stream = "stderr" }`.
+    Table(VerbosityTable),
+}
+
+/// The table form of [`VerbosityConfig`]: the two orthogonal knobs, each
+/// optional so a partial table deep-merges over the inherited default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(deny_unknown_fields)
+)]
+pub(crate) struct VerbosityTable {
+    /// How much of the host's own logging to suppress:
+    /// `off` | `quiet` | `very-quiet` | `silent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(extend("enum" = ["off", "quiet", "very-quiet", "silent", null]))
+    )]
+    pub level: Option<String>,
+    /// Whether to keep the host's stdout clean by diverting its diagnostics to
+    /// stderr: `inherit` | `stderr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(extend("enum" = ["inherit", "stderr", null]))
+    )]
+    pub stream: Option<String>,
+}
+
+/// `[resolution]` section, resolver policy knobs.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[cfg_attr(
     feature = "schema",
@@ -401,15 +537,15 @@ pub(crate) struct TasksSection {
     schemars(deny_unknown_fields)
 )]
 pub(crate) struct ResolutionSection {
-    /// `probe` (default) — PATH probe in canonical order when no signals
-    /// match; `npm` — legacy silent fallback; `error` — refuse to proceed.
+    /// `probe` (default), PATH probe in canonical order when no signals
+    /// match; `npm`, legacy silent fallback; `error`, refuse to proceed.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         feature = "schema",
         schemars(extend("enum" = ["probe", "npm", "error", null]))
     )]
     pub fallback: Option<String>,
-    /// `warn` (default), `error`, `ignore` — how to react when declaration
+    /// `warn` (default), `error`, `ignore`, how to react when declaration
     /// (manifest field) disagrees with detection (lockfile).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
@@ -423,18 +559,32 @@ pub(crate) struct ResolutionSection {
 /// [`INIT_TEMPLATE`]. A key absent from this table is reported as an
 /// [`DetectionWarning::UnknownConfigKey`] rather than aborting the load, so a
 /// config written by a newer `runner` never bricks an older binary (and vice
-/// versa). Keep in sync when adding a section or field — the
+/// versa). Keep in sync when adding a section or field; the
 /// `known_schema_covers_every_section` test guards section-level drift.
 const KNOWN_SCHEMA: &[(&str, &[&str])] = &[
     ("pm", &["node", "python"]),
     ("task_runner", &["prefer"]),
     ("tasks", &["prefer", "overrides"]),
-    ("install", &["pms", "scripts"]),
+    ("install", &["pms", "scripts", "on_collision"]),
     ("resolution", &["fallback", "on_mismatch"]),
     ("chain", &["keep_going", "kill_on_fail"]),
     ("github", &["group_output", "group_parallel"]),
     ("parallel", &["grouped"]),
+    ("runtime", &["js"]),
 ];
+
+/// Reserved keys under `[tasks]` that are section fields, not task entries.
+/// Every other key is a task name; a table-valued task entry has its fields
+/// checked against [`TASK_ENTRY_FIELDS`] (see [`collect_unknown_keys`]).
+const TASKS_RESERVED_KEYS: &[&str] = &["prefer", "overrides"];
+
+/// Recognized fields of a `[tasks.<name>]` table entry ([`TaskSettings`]).
+/// Mirrors the struct; the `known_task_entry_fields_match_schema` test guards
+/// drift. An unrecognized field warns (forward-compat) rather than aborting.
+const TASK_ENTRY_FIELDS: &[&str] = &["runner", "verbosity"];
+
+/// Recognized fields of a `[tasks.<name>].verbosity` table ([`VerbosityTable`]).
+const VERBOSITY_TABLE_FIELDS: &[&str] = &["level", "stream"];
 
 /// Collect forward-compat warnings for sections/fields this build doesn't
 /// recognize. Walks the raw parsed table against [`KNOWN_SCHEMA`]; a
@@ -453,6 +603,17 @@ pub(crate) fn collect_unknown_keys(value: &toml::Value) -> Vec<DetectionWarning>
             continue;
         };
         if let Some(body) = body.as_table() {
+            // `[tasks]` is an open map (task name → settings) with only
+            // `prefer`/`overrides` reserved, so a top-level key that isn't one
+            // of those is a task *name* (arbitrary — never an "unknown field").
+            // But a task's own *settings* have a fixed field set, so recurse one
+            // level to catch a typo like `[tasks.build] runer = "turbo"`, which
+            // would otherwise be silently dropped. Warnings keep forward-compat
+            // (a newer runner's field is tolerated, not fatal).
+            if section == "tasks" {
+                collect_unknown_task_keys(body, &mut warnings);
+                continue;
+            }
             for field in body.keys() {
                 if !known_fields.contains(&field.as_str()) {
                     warnings.push(DetectionWarning::UnknownConfigKey {
@@ -465,14 +626,52 @@ pub(crate) fn collect_unknown_keys(value: &toml::Value) -> Vec<DetectionWarning>
     warnings
 }
 
+/// Field-level forward-compat check for the `[tasks]` open map. A task entry is
+/// either a string shorthand (a source pin — no fields to check) or a table
+/// whose fields must be in [`TASK_ENTRY_FIELDS`], with its `verbosity` sub-table
+/// (when a table) checked against [`VERBOSITY_TABLE_FIELDS`]. Unknown fields are
+/// warned about (dotted path `tasks.<name>.<field>` /
+/// `tasks.<name>.verbosity.<sub>`), not errors, so a config from a newer runner
+/// still loads. Reserved section keys (`prefer`/`overrides`) are skipped.
+fn collect_unknown_task_keys(tasks: &toml::value::Table, warnings: &mut Vec<DetectionWarning>) {
+    for (name, entry) in tasks {
+        if TASKS_RESERVED_KEYS.contains(&name.as_str()) {
+            continue;
+        }
+        let Some(fields) = entry.as_table() else {
+            // A string-shorthand pin (`build = "turbo"`) has no fields.
+            continue;
+        };
+        for (field, value) in fields {
+            if !TASK_ENTRY_FIELDS.contains(&field.as_str()) {
+                warnings.push(DetectionWarning::UnknownConfigKey {
+                    path: format!("tasks.{name}.{field}"),
+                });
+                continue;
+            }
+            if field == "verbosity"
+                && let Some(verbosity) = value.as_table()
+            {
+                for sub in verbosity.keys() {
+                    if !VERBOSITY_TABLE_FIELDS.contains(&sub.as_str()) {
+                        warnings.push(DetectionWarning::UnknownConfigKey {
+                            path: format!("tasks.{name}.verbosity.{sub}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Load the project config, searching [`CONFIG_DIRS`] × plain/dotted
 /// [`CONFIG_FILENAME`] in precedence order.
 ///
 /// Returns `Ok(None)` when no candidate exists; `Ok(Some(_))` otherwise, with
 /// `LoadedConfig::path` set to the file actually loaded. The parse is
 /// forward-compatible: unknown sections/fields are tolerated (and returned as
-/// `warnings`) so version skew never aborts the load. Genuine failures —
-/// unreadable file, malformed TOML, or a wrong-typed *known* field — still
+/// `warnings`) so version skew never aborts the load. Genuine failures,
+/// unreadable file, malformed TOML, or a wrong-typed *known* field, still
 /// propagate as errors.
 ///
 /// # Errors
@@ -555,7 +754,10 @@ pub(crate) fn deprecation_warnings(config: &RunnerConfig) -> Vec<DetectionWarnin
         out.push(DetectionWarning::DeprecatedConfigKey {
             path: "task_runner.prefer".to_string(),
             replacement,
-            superseded: prefer_set || overrides_set,
+            // Share the resolver's exact supersession predicate so the warning
+            // can never disagree with what actually happened: a task entry with
+            // a source pin supersedes too, while a verbosity-only entry does not.
+            superseded: config.tasks.supersedes_legacy_prefer(),
         });
     }
     out
@@ -604,8 +806,8 @@ mod tests {
     use std::fs;
 
     use super::{
-        CONFIG_FILENAME, INIT_TEMPLATE, KNOWN_SCHEMA, LoadedConfig, load, parse_node_pm,
-        parse_python_pm,
+        CONFIG_FILENAME, INIT_TEMPLATE, KNOWN_SCHEMA, LoadedConfig, RunnerConfig, load,
+        parse_node_pm, parse_python_pm,
     };
     use crate::tool::test_support::TempDir;
     use crate::types::{DetectionWarning, PackageManager};
@@ -776,8 +978,184 @@ mod tests {
     }
 
     #[test]
+    fn verbosity_only_task_entry_does_not_supersede_legacy_prefer() {
+        // Regression (F1): a verbosity-only `[tasks.<name>]` entry names no
+        // source, so it must NOT flip the legacy `[task_runner].prefer`
+        // restriction off — otherwise adding a per-task verbosity knob silently
+        // changes task-source resolution.
+        let dir = TempDir::new("config-verbosity-only-not-superseding");
+        fs::write(
+            dir.path().join(CONFIG_FILENAME),
+            "[task_runner]\nprefer = [\"turbo\"]\n\n[tasks.build]\nverbosity = \"quiet\"\n",
+        )
+        .expect("seed config");
+
+        let loaded = load(dir.path())
+            .expect("config should parse")
+            .expect("config should be present");
+
+        assert!(
+            !loaded.config.tasks.supersedes_legacy_prefer(),
+            "a verbosity-only task entry must not supersede [task_runner].prefer",
+        );
+        assert!(
+            loaded.warnings.iter().any(|w| matches!(
+                w,
+                DetectionWarning::DeprecatedConfigKey {
+                    superseded: false,
+                    ..
+                }
+            )),
+            "deprecation warning must report superseded: false, got: {:?}",
+            loaded.warnings,
+        );
+    }
+
+    #[test]
+    fn task_pin_entry_supersedes_legacy_prefer() {
+        // A real source pin (bare string or a `runner` field) still supersedes,
+        // preserving the intended behavior of the open `[tasks]` map.
+        for body in [
+            "[task_runner]\nprefer = [\"turbo\"]\n\n[tasks]\nbuild = \"turbo\"\n",
+            "[task_runner]\nprefer = [\"turbo\"]\n\n[tasks.build]\nrunner = \"turbo\"\n",
+        ] {
+            let dir = TempDir::new("config-pin-supersedes");
+            fs::write(dir.path().join(CONFIG_FILENAME), body).expect("seed config");
+            let loaded = load(dir.path())
+                .expect("config should parse")
+                .expect("config should be present");
+            assert!(
+                loaded.config.tasks.supersedes_legacy_prefer(),
+                "a task entry with a source pin should supersede; body: {body}",
+            );
+            assert!(
+                loaded.warnings.iter().any(|w| matches!(
+                    w,
+                    DetectionWarning::DeprecatedConfigKey {
+                        superseded: true,
+                        ..
+                    }
+                )),
+                "expected superseded: true for a pin entry; body: {body}, got: {:?}",
+                loaded.warnings,
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_task_entry_field_warns_instead_of_silently_dropping() {
+        // Regression (F2): a typo'd per-task field (`runer` for `runner`) used
+        // to parse to an empty settings entry with the pin silently lost. It
+        // must now surface as an unknown-key warning (forward-compat: a warning,
+        // not a hard error).
+        let dir = TempDir::new("config-task-field-typo");
+        fs::write(
+            dir.path().join(CONFIG_FILENAME),
+            "[tasks]\nbuild = { runer = \"turbo\" }\n",
+        )
+        .expect("seed config");
+
+        let loaded = load(dir.path())
+            .expect("config should still load (forward-compat)")
+            .expect("config should be present");
+        assert_eq!(unknown_paths(&loaded), ["tasks.build.runer"]);
+    }
+
+    #[test]
+    fn unknown_verbosity_subfield_warns() {
+        let dir = TempDir::new("config-verbosity-subfield-typo");
+        fs::write(
+            dir.path().join(CONFIG_FILENAME),
+            "[tasks.build]\nverbosity = { levl = \"quiet\" }\n",
+        )
+        .expect("seed config");
+
+        let loaded = load(dir.path())
+            .expect("config should load")
+            .expect("config should be present");
+        assert!(
+            unknown_paths(&loaded).contains(&"tasks.build.verbosity.levl".to_string()),
+            "expected a tasks.build.verbosity.levl warning, got: {:?}",
+            unknown_paths(&loaded),
+        );
+    }
+
+    #[test]
+    fn valid_task_entries_produce_no_unknown_key_warnings() {
+        // No false positives: reserved keys, string shorthand, and the two real
+        // per-task fields (incl. a full verbosity table) are all recognized.
+        let dir = TempDir::new("config-task-entries-clean");
+        fs::write(
+            dir.path().join(CONFIG_FILENAME),
+            "[tasks]\nprefer = [\"turbo\"]\noverrides = { dev = \"bun\" }\nbuild = \
+             \"turbo\"\n\n[tasks.test]\nrunner = \"bun\"\nverbosity = { level = \"quiet\", stream \
+             = \"stderr\" }\n\n[tasks.lint]\nverbosity = \"silent\"\n",
+        )
+        .expect("seed config");
+
+        let loaded = load(dir.path())
+            .expect("config should parse")
+            .expect("config should be present");
+        assert!(
+            unknown_paths(&loaded).is_empty(),
+            "valid task entries must not warn, got: {:?}",
+            unknown_paths(&loaded),
+        );
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn known_task_entry_fields_match_schema() {
+        // Drift guard: the const field lists `collect_unknown_task_keys` checks
+        // against must match the real structs, or a renamed/added field would
+        // be spuriously warned about (or a typo silently tolerated).
+        use std::collections::BTreeSet;
+
+        fn schema_props<T: schemars::JsonSchema>() -> BTreeSet<String> {
+            let schema =
+                serde_json::to_value(schemars::schema_for!(T)).expect("schema should serialize");
+            schema["properties"]
+                .as_object()
+                .expect("struct schema must have properties")
+                .keys()
+                .cloned()
+                .collect()
+        }
+
+        assert_eq!(
+            super::TASK_ENTRY_FIELDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<BTreeSet<_>>(),
+            schema_props::<super::TaskSettings>(),
+            "TASK_ENTRY_FIELDS must match TaskSettings",
+        );
+        assert_eq!(
+            super::VERBOSITY_TABLE_FIELDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<BTreeSet<_>>(),
+            schema_props::<super::VerbosityTable>(),
+            "VERBOSITY_TABLE_FIELDS must match VerbosityTable",
+        );
+        // `TasksSection`'s named (non-flattened) fields ARE the reserved keys;
+        // the flattened `tasks` map is `additionalProperties`, not a property,
+        // so it never appears here. If a reserved field is added/renamed without
+        // updating TASKS_RESERVED_KEYS, `collect_unknown_task_keys` would treat
+        // it as a task entry (or vice versa) — this guard catches that.
+        assert_eq!(
+            super::TASKS_RESERVED_KEYS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<BTreeSet<_>>(),
+            schema_props::<super::TasksSection>(),
+            "TASKS_RESERVED_KEYS must match TasksSection's named fields",
+        );
+    }
+
+    #[test]
     fn tasks_section_validates() {
-        // `[tasks]` with a PM label and a per-task pin is a valid config —
+        // `[tasks]` with a PM label and a per-task pin is a valid config,
         // the same check `runner config validate` runs.
         let dir = TempDir::new("config-tasks-valid");
         fs::write(
@@ -813,7 +1191,7 @@ mod tests {
     #[test]
     fn load_warns_on_unknown_section_without_failing() {
         // Forward compat: a section this build doesn't know (a typo, or one a
-        // newer runner added) must not abort the load — it warns and the rest
+        // newer runner added) must not abort the load; it warns and the rest
         // of the config still applies.
         let dir = TempDir::new("config-unknown-key");
         fs::write(
@@ -862,13 +1240,21 @@ mod tests {
     #[test]
     fn known_schema_matches_init_template_sections_and_fields() {
         // Guard KNOWN_SCHEMA against drift in both directions, at section AND
-        // field granularity. The scaffold ships every knob (commented out), so
-        // its sections/fields are the canonical set; a field missing from
-        // KNOWN_SCHEMA makes `config init` write a file that warns about its
-        // own keys, while a stale KNOWN_SCHEMA entry lists a field nobody can
-        // set. Equality catches either, so adding a struct field forces the
-        // template and KNOWN_SCHEMA to be updated alongside it.
+        // field granularity. The scaffold ships every non-deprecated knob
+        // (commented out), so its sections/fields are the canonical set
+        // modulo deprecated sections (see DEPRECATED_SECTIONS below), which
+        // `render_init_template` deliberately omits so new users never get
+        // handed one; a field missing from KNOWN_SCHEMA makes `config init`
+        // write a file that warns about its own keys, while a stale
+        // KNOWN_SCHEMA entry lists a field nobody can set. Equality catches
+        // either, so adding a struct field forces the template and
+        // KNOWN_SCHEMA to be updated alongside it.
         use std::collections::{BTreeMap, BTreeSet};
+
+        // Sections KNOWN_SCHEMA recognizes (for backward-compat parsing) but
+        // that `render_init_template` intentionally leaves out of the
+        // scaffold because they're deprecated.
+        const DEPRECATED_SECTIONS: &[&str] = &["task_runner"];
 
         // Walk the template into section -> {field names it emits}.
         let mut template: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -883,7 +1269,7 @@ mod tests {
                 continue;
             }
             // Field lines are `key = ...`, shipped commented-out. Strip one
-            // leading `#`, then keep only a bare-identifier left of `=` — that
+            // leading `#`, then keep only a bare-identifier left of `=`; that
             // shape excludes the prose comments, which carry no `key =`.
             let body = trimmed.strip_prefix('#').map_or(trimmed, str::trim);
             let Some((lhs, _)) = body.split_once('=') else {
@@ -901,6 +1287,75 @@ mod tests {
             }
         }
 
+        let mut known: BTreeMap<String, BTreeSet<String>> = KNOWN_SCHEMA
+            .iter()
+            .map(|(name, fields)| {
+                (
+                    (*name).to_string(),
+                    fields.iter().map(|f| (*f).to_string()).collect(),
+                )
+            })
+            .collect();
+        for section in DEPRECATED_SECTIONS {
+            known.remove(*section);
+        }
+
+        assert_eq!(
+            template, known,
+            "INIT_TEMPLATE sections/fields must match KNOWN_SCHEMA (minus DEPRECATED_SECTIONS) \
+             exactly, keep the section structs, the scaffold template, and KNOWN_SCHEMA in sync \
+             when adding a knob"
+        );
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn known_schema_matches_generated_runner_config_schema() {
+        // known_schema_matches_init_template_sections_and_fields only
+        // catches INIT_TEMPLATE drifting from KNOWN_SCHEMA, a struct field
+        // added to a section without updating either the scaffold or
+        // KNOWN_SCHEMA passes that guard invisibly (template and KNOWN_SCHEMA
+        // still agree with each other, just not with the real type; the
+        // typed deserializer would accept the field while
+        // `collect_unknown_keys` spuriously flags it as unknown). Compare
+        // KNOWN_SCHEMA directly against the schemars-derived shape of
+        // RunnerConfig, independent of the scaffold.
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let schema = serde_json::to_value(schemars::schema_for!(RunnerConfig))
+            .expect("RunnerConfig schema should serialize");
+
+        let top_properties = schema["properties"]
+            .as_object()
+            .expect("RunnerConfig schema must have top-level properties");
+        let defs = schema["$defs"]
+            .as_object()
+            .expect("RunnerConfig schema must have $defs");
+
+        let generated: BTreeMap<String, BTreeSet<String>> = top_properties
+            .iter()
+            .map(|(section, section_schema)| {
+                let def_name = section_schema["$ref"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("#/$defs/"))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{section}: expected a $defs $ref in the generated schema, got \
+                             {section_schema:?}"
+                        )
+                    });
+                let fields = defs[def_name]["properties"]
+                    .as_object()
+                    .unwrap_or_else(|| {
+                        panic!("{def_name}: expected a properties object in the generated schema")
+                    })
+                    .keys()
+                    .cloned()
+                    .collect();
+                (section.clone(), fields)
+            })
+            .collect();
+
         let known: BTreeMap<String, BTreeSet<String>> = KNOWN_SCHEMA
             .iter()
             .map(|(name, fields)| {
@@ -912,9 +1367,10 @@ mod tests {
             .collect();
 
         assert_eq!(
-            template, known,
-            "INIT_TEMPLATE sections/fields must match KNOWN_SCHEMA exactly — keep the section \
-             structs, the scaffold template, and KNOWN_SCHEMA in sync when adding a knob"
+            generated, known,
+            "KNOWN_SCHEMA must match RunnerConfig's real (schemars-derived) shape exactly, a \
+             struct field with no KNOWN_SCHEMA entry is silently treated as unknown by \
+             collect_unknown_keys even though the typed deserializer accepts it"
         );
     }
 

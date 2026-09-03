@@ -1,7 +1,7 @@
 //! Local-file execution for `run <path>`.
 //!
-//! A token that points at a local file should be *run as that file* — never
-//! handed to a package manager's package-exec primitive (`bunx`/`npx`/
+//! A token that points at a local file should be *run as that file*, never
+//! handed to a package manager's package-exec primitive (`bun x`/`npx`/
 //! `pnpm dlx`/`deno x`/`uvx`), which would resolve a local path as a remote
 //! package spec and fail with a registry 404 or a `git clone` error.
 //!
@@ -13,8 +13,8 @@
 //! 1. **Directly executable file** (a native binary, or a script whose `#!`
 //!    line the kernel can honor) → spawned directly (`Command::new(path)`).
 //!    A recognized *source* file that merely carries the exec bit but has no
-//!    `#!` line is **not** run this way — `execve` cannot run shebang-less
-//!    text (it returns `ENOEXEC`) — it falls to outcome 3 instead.
+//!    `#!` line is **not** run this way; `execve` cannot run shebang-less
+//!    text (it returns `ENOEXEC`); it falls to outcome 3 instead.
 //! 2. **Non-executable file with a `#!` shebang** → the interpreter is
 //!    parsed (including `#!/usr/bin/env -S <interp> <args>`) and the file is
 //!    run through it.
@@ -28,11 +28,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::resolver::ResolutionOverrides;
 use crate::tool;
-use crate::types::{Ecosystem, PackageManager, ProjectContext};
+use crate::types::{Ecosystem, JsRuntime, PackageManager, ProjectContext};
 
 /// A resolved local-file dispatch: the spawnable command plus the short
 /// label shown in the `→` dispatch-arrow trace.
@@ -53,13 +53,13 @@ pub(super) struct LocalDispatch {
 /// target) wins first and a built artifact on disk cannot silently shadow it.
 ///
 /// Returns:
-/// - `Ok(None)` — `token` has no local prefix (a bare name, a relative
+/// - `Ok(None)`, `token` has no local prefix (a bare name, a relative
 ///   `bin/tool`, an existing directory, or a remote spec like `@scope/pkg`
 ///   or `github.com/owner/tool`); the caller continues normal task /
 ///   PM-exec resolution.
-/// - `Ok(Some(_))` — `token` resolves to a runnable file; the caller spawns
+/// - `Ok(Some(_))`, `token` resolves to a runnable file; the caller spawns
 ///   the returned command instead of touching any package manager.
-/// - `Err(_)` — `token` is unambiguously a local path that cannot be run
+/// - `Err(_)`, `token` is unambiguously a local path that cannot be run
 ///   (a missing file behind an explicit `./`/`/`/`~` prefix, or a file of
 ///   unrecognized type); surfaced as a clear error rather than a 404.
 pub(super) fn try_path_token(
@@ -75,9 +75,9 @@ pub(super) fn try_path_token(
     dispatch_for_path(ctx, overrides, token, &path, args)
 }
 
-/// Try to interpret a `token` *without* an explicit local-path prefix — a
+/// Try to interpret a `token` *without* an explicit local-path prefix, a
 /// bare name (`main.ts`) or a relative path bearing a separator
-/// (`bin/tool`) — as a runnable file under the project root (`ctx.root`).
+/// (`bin/tool`), as a runnable file under the project root (`ctx.root`).
 /// Used as a
 /// fallback *after* task lookup misses but before the PM-exec fallback, so a
 /// matching task always wins first (a bare name or a `make bin/tool` target
@@ -92,11 +92,11 @@ pub(super) fn try_path_token(
 /// directory) is left to the PM-exec fallback (a real package spec).
 ///
 /// Returns:
-/// - `Ok(None)` — `token` carries a local prefix, names nothing on disk, or
+/// - `Ok(None)`, `token` carries a local prefix, names nothing on disk, or
 ///   resolves to a non-file (a directory like `./cmd/foo`); the caller
 ///   continues to the PM-exec fallback.
-/// - `Ok(Some(_))` — `token` resolves to a runnable file; the caller spawns it.
-/// - `Err(_)` — `token` resolves to an existing regular file the chosen runtime
+/// - `Ok(Some(_))`, `token` resolves to a runnable file; the caller spawns it.
+/// - `Err(_)`, `token` resolves to an existing regular file the chosen runtime
 ///   can't run (an unsupported type, no shebang and not executable, or a `.tsx`
 ///   in a node-only project). Surfaces the same clear error the explicit `./`
 ///   form raises, never a swallowed `None` that mis-routes an existing file
@@ -116,7 +116,7 @@ pub(super) fn try_bare_file(
 /// Resolve a bare `token` against an explicit `base` directory. Split from
 /// [`try_bare_file`] so the lookup can be unit-tested against a temp
 /// directory without mutating the process working directory.
-fn bare_file_in(
+pub(super) fn bare_file_in(
     ctx: &ProjectContext,
     overrides: &ResolutionOverrides,
     base: &Path,
@@ -132,7 +132,7 @@ fn bare_file_in(
     }
     // The token names an existing regular file, so it is a local file: run it,
     // and if it can't be run (unsupported type, no shebang and not executable,
-    // or a `.tsx` resolved to Node) surface that as the clear local-file error —
+    // or a `.tsx` resolved to Node) surface that as the clear local-file error,
     // exactly what the explicit `./file` form does (`dispatch_for_path` ->
     // `build_command?`). Never swallow it into a `None` that falls through to
     // `pnpm exec`/`npx <file>` and a registry 404 (#69). Missing tokens and
@@ -154,7 +154,7 @@ fn dispatch_for_path(
     let Ok(meta) = fs::metadata(path) else {
         // The path resolves to nothing on disk. An explicit local path
         // (`./x`, `../x`, `/x`, `~/x`, `C:\x`) clearly means a file that
-        // is not there — report it plainly. Anything else (`@scope/pkg`,
+        // is not there; report it plainly. Anything else (`@scope/pkg`,
         // `github.com/owner/tool`) falls through so the PM-exec / Go
         // import-path fallback can treat it as a remote spec.
         if has_local_prefix(token) {
@@ -187,9 +187,20 @@ fn build_command(
     // text that `execve` cannot run) from a genuine self-executable script
     // or native binary. An execute-only file (mode 0111) cannot be opened for
     // read, so the probe simply yields `None` (no shebang to honor) rather
-    // than aborting — the kernel can still `execve` such a binary.
+    // than aborting; the kernel can still `execve` such a binary.
     let shebang = read_shebang(path);
     let routing = routing_for_extension(ctx, overrides, path);
+
+    // 0. An explicit `--runtime` outranks the file's own `#!` line and its
+    //    exec bit. Overriding `#!/usr/bin/env node` is the whole point of the
+    //    flag, and it is what every `node_modules/.bin` entry carries. Scoped
+    //    to files that would run on a JS runtime anyway, so `--runtime bun`
+    //    never hijacks a `#!/bin/sh` script, a `.py` file, or a `.tsx` Node
+    //    cannot execute. `--pm` is deliberately not part of this: it names an
+    //    installer, and the shebang has always won over it.
+    if let Some(runtime) = js_runtime_override(overrides, &routing, shebang.as_ref()) {
+        return Ok(command_for_runtime(runtime, path, args));
+    }
 
     // 1. Directly executable → spawn directly, *unless* it is a recognized
     //    source file with no `#!` line. On Unix the kernel honors a real
@@ -197,7 +208,7 @@ fn build_command(
     //    shebang-less source file with the exec bit (common on
     //    vfat/exfat/ntfs-3g mounts that report mode 0777 for every file)
     //    would otherwise hit `execve`, fail `ENOEXEC`, and never reach
-    //    bun/deno/node/uv/python/go — so route it to the runtime (outcome 3).
+    //    bun/deno/node/uv/python/go, so route it to the runtime (outcome 3).
     if is_directly_executable(path, meta)
         && (shebang.is_some() || matches!(routing, SourceRouting::Unrecognized))
     {
@@ -206,27 +217,21 @@ fn build_command(
         return Ok((String::from("exec"), command));
     }
 
-    // 2. A `#!` shebang names the interpreter explicitly — honor it even
+    // 2. A `#!` shebang names the interpreter explicitly; honor it even
     //    without the executable bit (and on Windows, which has none).
     if let Some(shebang) = shebang {
         return Ok(shebang_command(&shebang, path, args));
     }
 
-    // 3. A recognized source extension runs via the project runtime — except
+    // 3. A recognized source extension runs via the project runtime, except
     //    a `.jsx`/`.tsx` file resolved to Node, which Node cannot execute
     //    (no JSX transform; type-stripping covers only `.ts`/`.mts`/`.cts`).
     //    Erroring is honest; `node app.tsx` would be guaranteed-broken.
     match routing {
         SourceRouting::Runtime(runtime) => {
-            let (label, command) = command_for_runtime(runtime, path, args);
-            return Ok((label.to_string(), command));
+            return Ok(command_for_runtime(runtime, path, args));
         }
-        SourceRouting::NodeCannotRunJsx => bail!(
-            "node cannot run {}: Node has no JSX/TSX transform (it type-strips only \
-             .ts/.mts/.cts).\nhint: run it with bun or deno (a Bun/Deno project, or pass `--pm \
-             bun`/`--pm deno`).",
-            path.display(),
-        ),
+        SourceRouting::NodeCannotRunJsx => return Err(node_cannot_run_jsx(overrides, path)),
         SourceRouting::Unrecognized => {}
     }
 
@@ -237,6 +242,56 @@ fn build_command(
          give it a known extension (.ts/.tsx/.js/.mjs/.cjs/.py/.go).",
         path.display(),
     );
+}
+
+/// The error for a `.jsx`/`.tsx` file that resolved to the Node runtime, which
+/// has no JSX transform. Names the axis that reaches a JSX-capable runtime
+/// (`--runtime bun`/`--runtime deno`); when a runtime override pinned Node it
+/// reveals that override and its origin, so a user who set `[runtime].js` or
+/// `--runtime node` sees why the project's own runtime did not apply.
+fn node_cannot_run_jsx(overrides: &ResolutionOverrides, path: &Path) -> anyhow::Error {
+    let head = format!(
+        "node cannot run {}: Node has no JSX/TSX transform (it type-strips only .ts/.mts/.cts)",
+        path.display(),
+    );
+    let hint = "run it on a JSX-capable runtime with `--runtime bun` or `--runtime deno`";
+    match overrides.runtime.as_ref() {
+        Some(over) if over.runtime == JsRuntime::Node => anyhow!(
+            "{head}.\nthe node runtime is in effect ({}); override it with `--runtime bun` or \
+             `--runtime deno`.",
+            over.describe(),
+        ),
+        _ => anyhow!("{head}.\nhint: {hint}."),
+    }
+}
+
+/// The runtime an explicit `--runtime` imposes on this file, if the file is
+/// one a JS runtime would run at all.
+///
+/// A recognized JS extension qualifies. So does an extensionless or
+/// unrecognized file whose `#!` names node, bun or deno, which is how every
+/// `node_modules/.bin` entry is shaped. A `.jsx`/`.tsx` routed to Node does
+/// not: it stays with the error that says Node has no JSX transform.
+fn js_runtime_override(
+    overrides: &ResolutionOverrides,
+    routing: &SourceRouting,
+    shebang: Option<&Shebang>,
+) -> Option<Runtime> {
+    let runtime = super::runtime::overridden(overrides)?;
+    let applies = match routing {
+        SourceRouting::Runtime(Runtime::Bun | Runtime::Deno | Runtime::Node) => true,
+        SourceRouting::Unrecognized => shebang.is_some_and(runs_on_a_js_runtime),
+        _ => false,
+    };
+    applies.then(|| runtime.into())
+}
+
+/// Whether a `#!` line names a JavaScript runtime.
+fn runs_on_a_js_runtime(shebang: &Shebang) -> bool {
+    Path::new(&shebang.program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "node" | "nodejs" | "bun" | "deno"))
 }
 
 /// Whether `token` carries an explicit local-path prefix. Used to decide
@@ -260,7 +315,7 @@ pub(super) fn has_local_prefix(token: &str) -> bool {
 }
 
 /// Whether `token` starts with a Windows drive-letter root (`C:\` / `C:/`).
-fn is_windows_drive_abs(token: &str) -> bool {
+const fn is_windows_drive_abs(token: &str) -> bool {
     let bytes = token.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -269,7 +324,7 @@ fn is_windows_drive_abs(token: &str) -> bool {
 }
 
 /// Resolve `token` to an absolute path: expand a leading `~`, then anchor a
-/// relative path on `base` — the detected project root (`ctx.root`), which
+/// relative path on `base`, the detected project root (`ctx.root`), which
 /// also becomes the spawned child's working directory and is what task
 /// detection runs against. Anchoring here (rather than on the live process
 /// cwd) keeps local-file lookup consistent with every other dispatch step,
@@ -328,7 +383,7 @@ struct Shebang {
 ///
 /// I/O failure is non-fatal and yields `None`: by the time this runs the path
 /// is already a regular file (`fs::metadata` succeeded), so a failed
-/// `open`/`read` means an execute-only file (Unix mode 0111 — a legitimate
+/// `open`/`read` means an execute-only file (Unix mode 0111, a legitimate
 /// mode for compiled binaries) that the kernel can `execve` but cannot be
 /// opened `O_RDONLY` (EACCES). "No shebang we can honor" → defer to the exec
 /// bit / extension rather than hard-failing the whole dispatch.
@@ -359,10 +414,10 @@ fn read_shebang(path: &Path) -> Option<Shebang> {
 /// Parse a `#!` line into the interpreter program and its arguments.
 ///
 /// The kernel hands the interpreter exactly one argument: everything after the
-/// first whitespace, internal spaces intact — it does *not* whitespace-split.
+/// first whitespace, internal spaces intact; it does *not* whitespace-split.
 /// So a direct interpreter and a plain `env` both keep the remainder as a
 /// single argument. Only `env -S` / `--split-string` re-splits that argument,
-/// using env's own quote-aware parser ([`split_env_string`]) — never a naive
+/// using env's own quote-aware parser ([`split_env_string`]), never a naive
 /// `split_whitespace`, which would tear `--allow-read="a b"` in two and invent
 /// argv for `#!/usr/bin/env python3 -O`.
 fn parse_shebang(line: &str) -> Option<Shebang> {
@@ -381,7 +436,7 @@ fn parse_shebang(line: &str) -> Option<Shebang> {
         // --allow-read="a b"`) stay one token. Plain `env` (no `-S`) does NOT
         // split: the kernel's single argument is the program name, so
         // `#!/usr/bin/env python3 -O` resolves to the (bogus) program
-        // `"python3 -O"` exactly as the kernel would run it — `-S` is what adds
+        // `"python3 -O"` exactly as the kernel would run it; `-S` is what adds
         // the splitting.
         let split_form = rest
             .strip_prefix("--split-string=")
@@ -417,7 +472,7 @@ fn single_arg(rest: &str) -> Vec<String> {
 /// Split an `env -S` / `--split-string` argument the way GNU `env`'s
 /// split-string parser does for the cases shebangs actually use: ASCII
 /// whitespace separates words, while single quotes, double quotes, and a
-/// backslash keep a run — embedded spaces and all — as one word. This
+/// backslash keep a run, embedded spaces and all, as one word. This
 /// preserves quoted arguments (`--allow-read="a b"`) that `split_whitespace`
 /// would tear in two. The exotic `\t`/`\n`/`\c` escape sequences env also
 /// understands are vanishingly rare in shebangs and intentionally unmodeled.
@@ -519,6 +574,16 @@ enum Runtime {
     WindowsScript,
 }
 
+impl From<JsRuntime> for Runtime {
+    fn from(runtime: JsRuntime) -> Self {
+        match runtime {
+            JsRuntime::Node => Self::Node,
+            JsRuntime::Bun => Self::Bun,
+            JsRuntime::Deno => Self::Deno,
+        }
+    }
+}
+
 /// How a local file's extension routes for execution.
 #[derive(Debug, PartialEq, Eq)]
 enum SourceRouting {
@@ -528,7 +593,7 @@ enum SourceRouting {
     /// execute JSX/TSX: Node has no JSX transform and type-strips only
     /// `.ts`/`.mts`/`.cts`. A clear error, never a broken `node app.tsx`.
     NodeCannotRunJsx,
-    /// Not a recognized source extension — defer to the exec bit / shebang
+    /// Not a recognized source extension, defer to the exec bit / shebang
     /// (a native binary) or, failing that, outcome 4's error.
     Unrecognized,
 }
@@ -578,10 +643,16 @@ fn js_runtime(ctx: &ProjectContext, overrides: &ResolutionOverrides) -> Runtime 
     Runtime::Node
 }
 
-/// Resolve a JS runtime from an explicit override (`--pm`, `RUNNER_PM`, or
-/// `runner.toml` `[pm].node`/`[pm].deno`). A non-JS override (e.g.
-/// `--pm cargo`) yields `None` so detection decides instead.
+/// Resolve a JS runtime from an explicit override.
+///
+/// `--runtime`/`RUNNER_RUNTIME`/`[runtime].js` is the dedicated axis and wins
+/// outright. `--pm` is the fallback it grew out of: naming a JS package
+/// manager still implies its runtime, so `--pm bun main.ts` keeps working. A
+/// non-JS override (e.g. `--pm cargo`) yields `None` so detection decides.
 fn js_runtime_from_override(overrides: &ResolutionOverrides) -> Option<Runtime> {
+    if let Some(runtime) = super::runtime::overridden(overrides) {
+        return Some(runtime.into());
+    }
     let pm = overrides
         .pm
         .as_ref()
@@ -608,7 +679,7 @@ fn js_runtime_from_override(overrides: &ResolutionOverrides) -> Option<Runtime> 
 
 /// Python runtime: `uv run` when uv is overridden or detected, otherwise the
 /// plain interpreter. A non-uv Python override (poetry/pipenv) uses the
-/// plain interpreter — `uv run` would be wrong for those projects.
+/// plain interpreter; `uv run` would be wrong for those projects.
 fn py_runtime(ctx: &ProjectContext, overrides: &ResolutionOverrides) -> Runtime {
     let overridden = overrides.pm.as_ref().map(|over| over.pm).or_else(|| {
         overrides
@@ -631,20 +702,32 @@ fn py_runtime(ctx: &ProjectContext, overrides: &ResolutionOverrides) -> Runtime 
     }
 }
 
-/// Build the command (and trace label) for a runtime running `file`.
-fn command_for_runtime(runtime: Runtime, file: &Path, args: &[String]) -> (&'static str, Command) {
+/// Build the command (and trace label) for a runtime running `file`. The label
+/// is the command's own argv prefix, so the printed `→` line reproduces the
+/// dispatch when copied; the Deno arm derives it from the same permission list
+/// it passes rather than a hardcoded string that could drift from the argv.
+fn command_for_runtime(runtime: Runtime, file: &Path, args: &[String]) -> (String, Command) {
     match runtime {
-        Runtime::Bun => ("bun", tool::bun::run_file_cmd(file, args)),
-        Runtime::Deno => ("deno run", tool::deno::run_file_cmd(file, args)),
-        Runtime::Node => ("node", tool::node::run_file_cmd(file, args)),
-        Runtime::Uv => ("uv run", tool::uv::run_file_cmd(file, args)),
+        Runtime::Bun => (String::from("bun"), tool::bun::run_file_cmd(file, args)),
+        Runtime::Deno => (
+            format!("deno run {}", tool::deno::RUN_FILE_PERMISSIONS.join(" ")),
+            tool::deno::run_file_cmd(file, args),
+        ),
+        Runtime::Node => (String::from("node"), tool::node::run_file_cmd(file, args)),
+        Runtime::Uv => (String::from("uv run"), tool::uv::run_file_cmd(file, args)),
         Runtime::Python => (
-            tool::python::PYTHON_BIN,
+            String::from(tool::python::PYTHON_BIN),
             tool::python::run_file_cmd(file, args),
         ),
-        Runtime::Go => ("go run", tool::go_pm::run_file_cmd(file, args)),
+        Runtime::Go => (
+            String::from("go run"),
+            tool::go_pm::run_file_cmd(file, args),
+        ),
         #[cfg(windows)]
-        Runtime::WindowsScript => windows_script_command(file, args),
+        Runtime::WindowsScript => {
+            let (label, command) = windows_script_command(file, args);
+            (String::from(label), command)
+        }
     }
 }
 
@@ -692,6 +775,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -708,6 +792,41 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn deno_run_label() -> String {
+        format!(
+            "deno run {}",
+            crate::tool::deno::RUN_FILE_PERMISSIONS.join(" ")
+        )
+    }
+
+    #[test]
+    fn deno_dispatch_label_reproduces_the_real_argv() {
+        // Regression: the label prints on every dispatch and a user copies it,
+        // so it must be the command's own argv prefix. The Deno arm once
+        // labelled `deno run` while spawning `deno run -A <file>`, making a
+        // granted run indistinguishable from a bare one and a copied line
+        // behave differently.
+        let dir = TempDir::new("deno-label-argv");
+        let file = dir.path().join("main.ts");
+        std::fs::write(&file, "console.log(1)\n").expect("file should be written");
+        let meta = std::fs::metadata(&file).expect("metadata should read");
+
+        let (label, command) = build_command(
+            &context(vec![PackageManager::Deno]),
+            &ResolutionOverrides::default(),
+            &file,
+            &meta,
+            &[String::from("--port"), String::from("8080")],
+        )
+        .expect("a deno .ts should build a command");
+
+        let label_parts: Vec<&str> = label.split(' ').collect();
+        assert_eq!(label_parts[0], command.get_program().to_string_lossy());
+        let argv = args_of(&command);
+        assert_eq!(argv[..label_parts.len() - 1], label_parts[1..]);
+        assert_eq!(argv[label_parts.len() - 1], file.to_string_lossy());
     }
 
     #[test]
@@ -776,8 +895,8 @@ mod tests {
 
     #[test]
     fn parse_shebang_plain_env_keeps_tail_as_single_argument() {
-        // Plain `env` (no `-S`) gets ONE argument from the kernel — the whole
-        // remainder — and treats it as the program name. It does not split on
+        // Plain `env` (no `-S`) gets ONE argument from the kernel, the whole
+        // remainder, and treats it as the program name. It does not split on
         // whitespace (that's what `-S` is for), so `env python3 -O` resolves to
         // the program `"python3 -O"`, matching how the kernel runs the file.
         let parsed = parse_shebang("#!/usr/bin/env python3 -O").expect("should parse");
@@ -793,7 +912,7 @@ mod tests {
     #[test]
     fn parse_shebang_direct_interpreter_keeps_tail_as_single_argument() {
         // A direct interpreter also receives a single kernel argument: the
-        // whole remainder, internal spaces intact — never re-split.
+        // whole remainder, internal spaces intact, never re-split.
         let parsed = parse_shebang("#!/bin/awk -f -v").expect("should parse");
         assert_eq!(parsed.program, "/bin/awk");
         assert_eq!(parsed.args, ["-f -v"]);
@@ -1057,7 +1176,7 @@ mod tests {
     fn build_command_spawns_execute_only_binary_directly() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        // A native binary at mode 0111 (execute-only — a legitimate mode):
+        // A native binary at mode 0111 (execute-only, a legitimate mode):
         // the kernel can `execve` it, but `open(O_RDONLY)` returns EACCES so
         // the shebang probe cannot read it. It must still spawn directly
         // (outcome 1) rather than hard-fail on the unreadable shebang read.
@@ -1089,9 +1208,9 @@ mod tests {
 
         // A recognized source file at mode 0111 (execute-only). The shebang
         // probe hits EACCES, but that must NOT propagate as an error (which
-        // `bare_file_in`'s `.ok()` would swallow into a `bunx main.ts` 404).
+        // `bare_file_in`'s `.ok()` would swallow into a `bun x main.ts` 404).
         // It routes through the detected runtime instead, upholding the
-        // no-bunx-on-a-local-file invariant.
+        // no-bun-x-on-a-local-file invariant.
         let dir = TempDir::new("local-exec-only-ts");
         let file = dir.path().join("main.ts");
         std::fs::write(&file, "console.log(1)\n").expect("file should be written");
@@ -1108,8 +1227,143 @@ mod tests {
         )
         .expect("an execute-only source file should route to its runtime");
 
-        assert_eq!(label, "bun", "a 0111 .ts routes to bun, never bunx");
+        assert_eq!(label, "bun", "a 0111 .ts routes to bun, never bun x");
         assert_eq!(command.get_program().to_string_lossy(), "bun");
+    }
+
+    fn forcing(runtime: crate::types::JsRuntime) -> ResolutionOverrides {
+        ResolutionOverrides {
+            runtime: Some(crate::resolver::RuntimeOverride {
+                runtime,
+                origin: crate::resolver::OverrideOrigin::CliFlag,
+            }),
+            ..ResolutionOverrides::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_command_runtime_override_outranks_a_node_shebang() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // The shape every `node_modules/.bin` entry has: exec bit plus a node
+        // shebang. Both branches used to return before anything read the
+        // runtime, so `--runtime bun` dispatched `node`.
+        let dir = TempDir::new("local-shebang-override");
+        let file = dir.path().join("cli");
+        std::fs::write(&file, "#!/usr/bin/env node\nconsole.log(1)\n").expect("file written");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let meta = std::fs::metadata(&file).expect("metadata should read");
+
+        let (label, command) = build_command(
+            &context(vec![]),
+            &forcing(crate::types::JsRuntime::Bun),
+            &file,
+            &meta,
+            &[],
+        )
+        .expect("a forced runtime should build a command");
+
+        assert_eq!(label, "bun");
+        assert_eq!(command.get_program().to_string_lossy(), "bun");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_command_runtime_override_leaves_a_shell_script_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // A JS runtime has no business running `#!/bin/sh`.
+        let dir = TempDir::new("local-sh-override");
+        let file = dir.path().join("build.sh");
+        std::fs::write(&file, "#!/bin/sh\necho hi\n").expect("file written");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let meta = std::fs::metadata(&file).expect("metadata should read");
+
+        let (label, _) = build_command(
+            &context(vec![]),
+            &forcing(crate::types::JsRuntime::Bun),
+            &file,
+            &meta,
+            &[],
+        )
+        .expect("a shell script should still spawn");
+
+        assert_eq!(label, "exec");
+    }
+
+    #[test]
+    fn build_command_runtime_override_still_refuses_tsx_on_node() {
+        // Forcing node does not make Node grow a JSX transform.
+        let dir = TempDir::new("local-tsx-override");
+        let file = dir.path().join("app.tsx");
+        std::fs::write(&file, "export default () => <div/>;\n").expect("file written");
+        let meta = std::fs::metadata(&file).expect("metadata should read");
+
+        let err = build_command(
+            &context(vec![PackageManager::Bun]),
+            &forcing(crate::types::JsRuntime::Node),
+            &file,
+            &meta,
+            &[],
+        )
+        .expect_err("node cannot run tsx");
+
+        assert!(format!("{err:#}").contains("JSX/TSX transform"));
+    }
+
+    #[test]
+    fn jsx_error_hint_names_the_runtime_axis_not_pm() {
+        // The stale hint told the user to pass `--pm bun`/`--pm deno`, a dead
+        // end once a runtime override outranks `--pm`. The hint names the axis
+        // that actually reaches a JSX-capable runtime instead.
+        let dir = TempDir::new("jsx-hint");
+        let file = dir.path().join("app.tsx");
+        std::fs::write(&file, "export default () => <div/>;\n").expect("file written");
+        let meta = std::fs::metadata(&file).expect("metadata should read");
+
+        let err = build_command(
+            &context(vec![PackageManager::Pnpm]),
+            &ResolutionOverrides::default(),
+            &file,
+            &meta,
+            &[],
+        )
+        .expect_err("node cannot run tsx");
+        let msg = format!("{err:#}");
+
+        assert!(msg.contains("--runtime bun"), "msg: {msg}");
+        assert!(msg.contains("--runtime deno"), "msg: {msg}");
+        assert!(!msg.contains("--pm"), "hint must not steer to --pm: {msg}");
+    }
+
+    #[test]
+    fn jsx_error_reveals_a_runtime_override_and_its_origin() {
+        // The reproduced case: a Deno project whose runtime is pinned to Node.
+        // The error names the override and where it came from, and steers to
+        // `--runtime`, never `--pm` (which cannot move the runtime off Node).
+        let dir = TempDir::new("jsx-override-origin");
+        let file = dir.path().join("app.tsx");
+        std::fs::write(&file, "export default () => <div/>;\n").expect("file written");
+        let meta = std::fs::metadata(&file).expect("metadata should read");
+
+        let err = build_command(
+            &context(vec![PackageManager::Deno]),
+            &forcing(crate::types::JsRuntime::Node),
+            &file,
+            &meta,
+            &[],
+        )
+        .expect_err("node cannot run tsx even when forced");
+        let msg = format!("{err:#}");
+
+        assert!(msg.contains("in effect"), "must reveal the override: {msg}");
+        assert!(
+            msg.contains("--runtime (CLI override)"),
+            "must attribute the override to its origin: {msg}",
+        );
+        assert!(msg.contains("--runtime deno"), "msg: {msg}");
+        assert!(!msg.contains("--pm"), "msg: {msg}");
     }
 
     #[cfg(unix)]
@@ -1291,14 +1545,14 @@ mod tests {
         .expect("a runnable bare file should not error")
         .expect("a runnable bare file should dispatch");
 
-        assert_eq!(dispatch.label, "deno run");
+        assert_eq!(dispatch.label, deno_run_label());
         assert_eq!(dispatch.command.get_program().to_string_lossy(), "deno");
     }
 
     #[test]
     fn bare_file_missing_token_falls_through_to_pm_exec() {
         // A bare token with no matching file on disk is a real package-spec
-        // candidate (`runner biome` → `bunx biome`), so it keeps falling
+        // candidate (`runner biome` → `bun x biome`), so it keeps falling
         // through to the PM-exec fallback rather than erroring.
         let dir = TempDir::new("bare-file-miss");
         let ctx = context(vec![PackageManager::Bun]);
@@ -1315,9 +1569,9 @@ mod tests {
     #[test]
     fn bare_file_existing_unsupported_file_errors() {
         // Once the token names an existing regular file it is a local file: an
-        // unsupported one (`data.bin` — no extension we run, no shebang, not
+        // unsupported one (`data.bin`, no extension we run, no shebang, not
         // executable) surfaces the clear local-file error instead of falling
-        // through to `bunx data.bin` and a registry 404, matching the explicit
+        // through to `bun x data.bin` and a registry 404, matching the explicit
         // `./data.bin` form (#69).
         let dir = TempDir::new("bare-file-unsupported");
         std::fs::write(dir.path().join("data.bin"), [0u8, 1, 2]).expect("file should be written");
@@ -1333,7 +1587,7 @@ mod tests {
     fn bare_file_errors_on_jsx_in_node_project() {
         // Regression for #69: a bare (no `./` prefix) `app.tsx` that exists on
         // disk in a node-only project must surface the same `node cannot run`
-        // error the explicit `./app.tsx` form raises — never let `build_command`'s
+        // error the explicit `./app.tsx` form raises, never let `build_command`'s
         // error be swallowed into a `None` that falls through to `pnpm exec
         // app.tsx` / `npx app.tsx` and a registry 404.
         let dir = TempDir::new("bare-tsx-node");
@@ -1359,7 +1613,7 @@ mod tests {
     fn try_bare_file_declines_local_prefix_tokens() {
         // Prefix-bearing paths are the pre-task path branch's responsibility;
         // the after-miss fallback must decline them outright. A prefix-less
-        // relative path like `bin/tool` is NOT declined here — see
+        // relative path like `bin/tool` is NOT declined here. See
         // `bare_file_resolves_relative_separator_token`.
         let ctx = context(vec![PackageManager::Bun]);
         let defaults = ResolutionOverrides::default();
@@ -1377,7 +1631,7 @@ mod tests {
     fn try_path_token_declines_relative_separator_tokens() {
         // `bin/tool` carries a separator but no explicit local prefix, so the
         // pre-task path branch must decline it (returning `None` without
-        // touching the filesystem) — a matching `make bin/tool` task wins
+        // touching the filesystem); a matching `make bin/tool` task wins
         // first. Only an explicit `./bin/tool` outranks a task.
         let result = try_path_token(
             &context(vec![PackageManager::Bun]),
@@ -1397,7 +1651,7 @@ mod tests {
     fn bare_file_resolves_relative_separator_token() {
         // The after-miss fallback accepts a prefix-less relative path that
         // carries a separator (`bin/main.ts`), resolving it under the base
-        // directory — so an unmatched make-style target name still runs as a
+        // directory, so an unmatched make-style target name still runs as a
         // local file once task lookup has missed.
         let dir = TempDir::new("bare-file-nested");
         std::fs::create_dir(dir.path().join("bin")).expect("subdir should be created");
@@ -1414,17 +1668,17 @@ mod tests {
         .expect("a runnable relative-separator file should not error")
         .expect("a runnable relative-separator file should dispatch");
 
-        assert_eq!(dispatch.label, "deno run");
+        assert_eq!(dispatch.label, deno_run_label());
         assert_eq!(dispatch.command.get_program().to_string_lossy(), "deno");
     }
 
     #[test]
     fn try_bare_file_resolves_against_ctx_root() {
         // The bare-file fallback anchors on `ctx.root` (the detected project
-        // dir / `--dir` target), not the live process cwd — a `main.ts` under
+        // dir / `--dir` target), not the live process cwd; a `main.ts` under
         // the project root runs even when the shell cwd is elsewhere. This is
         // what stops a `--dir`-set run from missing the file and mis-routing
-        // into the `bunx main.ts` 404 fallback (issue #69).
+        // into the package-manager exec fallback (issue #69).
         let dir = TempDir::new("bare-root");
         std::fs::write(dir.path().join("main.ts"), "console.log(1)\n")
             .expect("file should be written");
@@ -1434,14 +1688,14 @@ mod tests {
             .expect("a runnable bare file under ctx.root should not error")
             .expect("a runnable bare file under ctx.root should dispatch");
 
-        assert_eq!(dispatch.label, "deno run");
+        assert_eq!(dispatch.label, deno_run_label());
         assert_eq!(dispatch.command.get_program().to_string_lossy(), "deno");
     }
 
     #[test]
     fn try_path_token_resolves_relative_prefix_against_ctx_root() {
         // An explicit `./main.ts` is joined onto `ctx.root`, so it resolves the
-        // project-root file regardless of the process cwd — consistent with
+        // project-root file regardless of the process cwd, consistent with
         // task detection and the spawned child's working directory.
         let dir = TempDir::new("path-root");
         std::fs::write(dir.path().join("main.ts"), "console.log(1)\n")

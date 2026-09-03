@@ -1,4 +1,4 @@
-//! Deno — secure JavaScript/TypeScript runtime.
+//! Deno, secure JavaScript/TypeScript runtime.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -192,13 +192,20 @@ pub(crate) fn extract_tasks(dir: &Path) -> anyhow::Result<Vec<(String, Option<St
 }
 
 /// `deno task <task> [args...]`
-pub(crate) fn run_cmd(task: &str, args: &[String]) -> Command {
+pub(crate) fn run_cmd(task: &str, args: &[String], verbosity: super::HostVerbosity) -> Command {
     let mut c = super::program::command("deno");
-    c.arg("task").arg(task).args(args);
+    c.arg("task");
+    // `-q`/`--quiet` suppresses `deno task`'s own diagnostic output. It must
+    // precede the task name; anything after is forwarded to the task. deno has
+    // no stdout-diversion primitive, so the stream axis no-ops.
+    if verbosity.silences() {
+        c.arg("-q");
+    }
+    c.arg(task).args(args);
     c
 }
 
-/// `deno x <args...>` — Deno's `npx`-equivalent (Deno 2.x+).
+/// `deno x <args...>`, Deno's `npx`-equivalent (Deno 2.x+).
 ///
 /// Resolves and runs an `npm:` / `jsr:` package's binary entry point
 /// without installing it permanently. Bare-name targets (no registry
@@ -226,43 +233,67 @@ pub(crate) fn install_cmd(scripts: ScriptDirective) -> Command {
     c
 }
 
-/// `deno run <file> [args...]` — execute a local source file with the
+/// Permissions granted to a local file run on Deno: filesystem, network,
+/// environment, subprocess and system-info access. Deno denies all of these by
+/// default and ignores the file's shebang, so without them a file that runs
+/// unprompted under node or bun dies under deno the moment it reads a file, hits
+/// the network, or looks at an env var. Stops short of `-A`, whose extra
+/// `--allow-import` would let the file fetch and execute code from any host;
+/// node rejects a remote `http(s)` import and bun cannot resolve one, so Deno's
+/// default import allowlist is the honest match and stays in force.
+pub(crate) const RUN_FILE_PERMISSIONS: &[&str] = &[
+    "--allow-read",
+    "--allow-write",
+    "--allow-net",
+    "--allow-env",
+    "--allow-run",
+    "--allow-sys",
+];
+
+/// `deno run <perms> <file> [args...]`, execute a local source file with the
 /// Deno runtime. Distinct from [`exec_cmd`] (`deno x`), which resolves a
-/// remote `npm:`/`jsr:` package; this runs an on-disk path. No permission
-/// flags are added, so the file runs under Deno's default deny-all sandbox;
-/// `deno run <file>` does not honor the file's shebang, so any required
-/// `--allow-*` / `--deny-*` must be supplied by the caller.
+/// remote `npm:`/`jsr:` package; this runs an on-disk path. See
+/// [`RUN_FILE_PERMISSIONS`] for the grant and why it is not `-A`.
 pub(crate) fn run_file_cmd(file: &Path, args: &[String]) -> Command {
     let mut c = super::program::command("deno");
-    c.arg("run").arg(file).args(args);
+    c.arg("run").args(RUN_FILE_PERMISSIONS).arg(file).args(args);
     c
 }
 
-/// Whether this Deno project materializes a local `node_modules/` — its
-/// `nodeModulesDir` resolves to `auto`/`manual` (Deno 2.x) or the legacy
-/// boolean `true`. When it does, `deno install` writes the same directory a
-/// node-ecosystem PM (`npm`/`yarn`/`pnpm`/`bun`) would, so installing with
-/// both is a collision. Unreadable/absent config or any other value
-/// (`none`, unset) means Deno keeps deps in its global cache — no collision.
+/// Whether this Deno project materializes a local `node_modules/`, in which
+/// case `deno install` writes the same directory a node-ecosystem PM
+/// (`npm`/`yarn`/`pnpm`/`bun`) would.
+///
+/// An explicit `nodeModulesDir` decides it: `auto`/`manual` (Deno 2.x) or the
+/// legacy boolean `true` write the directory, `none`/`false` keep dependencies
+/// in Deno's global cache. Absent, the answer follows Deno's own default, which
+/// depends on the project: Deno's docs say "projects with a `package.json`
+/// default to the manual `node_modules` mode, which is why the explicit `deno
+/// install` step is needed", and everything else resolves npm packages from the
+/// global cache.
 pub(crate) fn writes_node_modules(dir: &Path) -> bool {
+    declared_node_modules_dir(dir).unwrap_or_else(|| node::has_package_json(dir))
+}
+
+/// The `nodeModulesDir` setting from the nearest Deno config, as a yes/no.
+/// `None` when there is no config, none that parses, or no such key in it.
+fn declared_node_modules_dir(dir: &Path) -> Option<bool> {
     #[derive(Deserialize)]
     struct Partial {
         #[serde(rename = "nodeModulesDir")]
         node_modules_dir: Option<serde_json::Value>,
     }
-    let Some(path) = find_config_upwards(dir) else {
-        return false;
-    };
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(parsed) = json5::from_str::<Partial>(&content) else {
-        return false;
-    };
-    match parsed.node_modules_dir {
-        Some(serde_json::Value::Bool(enabled)) => enabled,
-        Some(serde_json::Value::String(mode)) => matches!(mode.as_str(), "auto" | "manual"),
-        _ => false,
+    let path = find_config_upwards(dir)?;
+    let content = std::fs::read_to_string(&path).ok()?;
+    let parsed = json5::from_str::<Partial>(&content).ok()?;
+    match parsed.node_modules_dir? {
+        serde_json::Value::Bool(enabled) => Some(enabled),
+        serde_json::Value::String(mode) => match mode.as_str() {
+            "auto" | "manual" => Some(true),
+            "none" => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -303,8 +334,10 @@ mod tests {
 
     #[test]
     fn run_file_cmd_uses_deno_run_with_file() {
-        // A local `.ts`/`.js` source file dispatches as `deno run <file>`,
-        // never `deno x <file>` (the registry-package path).
+        // A local `.ts`/`.js` source file dispatches as `deno run <perms>
+        // <file>`, never `deno x <file>` (the registry-package path). The
+        // permissions precede the file; after it, deno forwards to the script.
+        use super::RUN_FILE_PERMISSIONS;
         let args = [String::from("--port"), String::from("8080")];
         let cmd = run_file_cmd(Path::new("/abs/server.ts"), &args);
         let built: Vec<_> = cmd
@@ -312,14 +345,53 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
 
+        let mut expected = vec![String::from("run")];
+        expected.extend(RUN_FILE_PERMISSIONS.iter().map(|p| (*p).to_string()));
+        expected.extend([
+            String::from("/abs/server.ts"),
+            String::from("--port"),
+            String::from("8080"),
+        ]);
         assert_eq!(cmd.get_program().to_string_lossy(), "deno");
-        assert_eq!(built, ["run", "/abs/server.ts", "--port", "8080"]);
+        assert_eq!(built, expected);
+    }
+
+    #[test]
+    fn run_file_cmd_grants_the_narrow_set_not_allow_all() {
+        // Regression: without a grant the same file works under node/bun and
+        // dies under deno the moment it touches env, fs or the network, since
+        // `deno run <file>` ignores the file's shebang and defaults deny-all.
+        // The grant is the granular set, never `-A`: `-A` adds `--allow-import`
+        // (arbitrary-host remote code execution), which neither node nor bun
+        // permit, so Deno's default import allowlist is left in force.
+        let built: Vec<_> = run_file_cmd(Path::new("/abs/main.ts"), &[])
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        for flag in [
+            "--allow-read",
+            "--allow-write",
+            "--allow-net",
+            "--allow-env",
+            "--allow-run",
+            "--allow-sys",
+        ] {
+            assert!(built.iter().any(|a| a == flag), "{flag} in {built:?}");
+        }
+        assert!(!built.iter().any(|a| a == "-A"), "argv: {built:?}");
+        assert!(
+            !built
+                .iter()
+                .any(|a| a == "--allow-all" || a == "--allow-import"),
+            "argv: {built:?}",
+        );
     }
 
     #[test]
     fn exec_uses_deno_x_passthrough() {
         // `runner --pm deno run npm:create-vite my-app` should build
-        // `deno x npm:create-vite my-app` — the `x` subcommand sits
+        // `deno x npm:create-vite my-app`; the `x` subcommand sits
         // before the target so Deno's `npx`-equivalent picks up the
         // user's verbatim args.
         let args = [String::from("npm:create-vite"), String::from("my-app")];
@@ -351,10 +423,65 @@ mod tests {
     }
 
     #[test]
+    fn unset_node_modules_dir_follows_denos_own_default() {
+        use super::writes_node_modules;
+
+        // "Projects with a package.json default to the manual node_modules
+        // mode, which is why the explicit `deno install` step is needed."
+        let with_manifest = TempDir::new("deno-nmd-package-json");
+        fs::write(with_manifest.path().join("deno.json"), r#"{ "tasks": {} }"#).expect("config");
+        fs::write(with_manifest.path().join("package.json"), r#"{"name":"x"}"#)
+            .expect("package.json");
+        assert!(
+            writes_node_modules(with_manifest.path()),
+            "`deno install` populates node_modules for a package.json project",
+        );
+
+        // Without one, npm packages resolve from the global cache.
+        let without = TempDir::new("deno-nmd-no-package-json");
+        fs::write(without.path().join("deno.json"), r#"{ "tasks": {} }"#).expect("config");
+        assert!(!writes_node_modules(without.path()));
+
+        // An explicit `none` still wins over the package.json default.
+        let opted_out = TempDir::new("deno-nmd-opted-out");
+        fs::write(
+            opted_out.path().join("deno.json"),
+            r#"{ "nodeModulesDir": "none" }"#,
+        )
+        .expect("config");
+        fs::write(opted_out.path().join("package.json"), r#"{"name":"x"}"#).expect("package.json");
+        assert!(!writes_node_modules(opted_out.path()));
+
+        // Unknown values do not silently opt out; they defer to the project
+        // default just like an absent declaration.
+        for (i, value) in [r#""future-mode""#, "42"].iter().enumerate() {
+            let invalid = TempDir::new(&format!("deno-nmd-invalid-{i}"));
+            fs::write(
+                invalid.path().join("deno.json"),
+                format!(r#"{{ "nodeModulesDir": {value} }}"#),
+            )
+            .expect("config");
+            fs::write(invalid.path().join("package.json"), r#"{"name":"x"}"#)
+                .expect("package.json");
+            assert!(writes_node_modules(invalid.path()), "value: {value}");
+        }
+    }
+
+    #[test]
     fn writes_node_modules_false_without_config() {
         use super::writes_node_modules;
         let dir = TempDir::new("deno-no-config");
         assert!(!writes_node_modules(dir.path()));
+    }
+
+    #[test]
+    fn a_config_less_deno_project_with_a_package_json_still_writes_node_modules() {
+        // Deno needs no config at all: `deno.lock` alone detects it, and
+        // `deno install` reads the package.json.
+        use super::writes_node_modules;
+        let dir = TempDir::new("deno-no-config-package-json");
+        fs::write(dir.path().join("package.json"), r#"{"name":"x"}"#).expect("package.json");
+        assert!(writes_node_modules(dir.path()));
     }
 
     #[test]
@@ -502,5 +629,32 @@ mod tests {
             "packages/*",
             Path::new("packages/site/src"),
         ));
+    }
+}
+
+#[cfg(test)]
+mod verbosity_tests {
+    use super::run_cmd;
+    use crate::tool::{HostVerbosity, QuietLevel};
+
+    fn argv(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn run_cmd_default_adds_no_verbosity_flag() {
+        let v = HostVerbosity::default();
+        assert_eq!(argv(&run_cmd("build", &[], v)), ["task", "build"]);
+    }
+
+    #[test]
+    fn run_cmd_quiet_maps_to_host_flag() {
+        let v = HostVerbosity {
+            level: QuietLevel::Quiet,
+            ..HostVerbosity::default()
+        };
+        assert_eq!(argv(&run_cmd("build", &[], v)), ["task", "-q", "build"]);
     }
 }

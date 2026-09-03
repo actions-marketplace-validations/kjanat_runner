@@ -13,6 +13,8 @@ use serde_json::Value;
 pub(super) struct SectionDoc {
     /// The section's own description (from the field that holds it).
     pub description: Option<String>,
+    /// Whether the schema flags the section as deprecated.
+    pub deprecated: bool,
     /// Per-field documentation, keyed by field name.
     pub fields: BTreeMap<String, FieldDoc>,
 }
@@ -25,9 +27,22 @@ pub(super) struct FieldDoc {
     pub enum_values: Vec<String>,
     /// Whether the schema flags the field as deprecated.
     pub deprecated: bool,
-    /// Whether the schema types this field as an object (a nested table
-    /// writable as its own `[section.field]` header, e.g. `[tasks.overrides]`).
-    pub is_table: bool,
+    /// The value shape the schema declares.
+    pub field_type: FieldType,
+}
+
+/// The (single) JSON type shape a field schema declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldType {
+    /// An object, a nested table writable as its own `[section.field]`
+    /// header, e.g. `[tasks.overrides]`.
+    Table,
+    /// An array (a TOML sequence, e.g. `prefer = [...]`).
+    Array,
+    /// A string, including closed string enums.
+    String,
+    /// Anything else (booleans, numbers).
+    Other,
 }
 
 /// Section docs keyed by TOML section name (`pm`, `tasks`, …).
@@ -47,17 +62,23 @@ impl SchemaIndex {
         if let Some(props) = schema.get("properties").and_then(Value::as_object) {
             for (name, section) in props {
                 let description = string_field(section, "description");
-                let fields = section
+                let def = section
                     .get("$ref")
                     .and_then(Value::as_str)
                     .and_then(|r| r.strip_prefix("#/$defs/"))
-                    .and_then(|def_name| defs.and_then(|d| d.get(def_name)))
-                    .map(field_docs)
-                    .unwrap_or_default();
+                    .and_then(|def_name| defs.and_then(|d| d.get(def_name)));
+                let fields = def.map(field_docs).unwrap_or_default();
+                // `deprecated` may sit on the property or (via `extend`) on
+                // the referenced `$defs` entry.
+                let deprecated = [Some(section), def]
+                    .into_iter()
+                    .flatten()
+                    .any(is_deprecated);
                 sections.insert(
                     name.clone(),
                     SectionDoc {
                         description,
+                        deprecated,
                         fields,
                     },
                 );
@@ -79,7 +100,7 @@ impl SchemaIndex {
         for (name, doc) in &self.sections {
             paths.push(name.clone());
             for (field, field_doc) in &doc.fields {
-                if field_doc.is_table {
+                if field_doc.field_type == FieldType::Table {
                     paths.push(format!("{name}.{field}"));
                 }
             }
@@ -97,7 +118,7 @@ fn field_docs(def: &Value) -> BTreeMap<String, FieldDoc> {
     props
         .iter()
         .map(|(field, schema)| {
-            let enum_values = schema
+            let enum_values: Vec<String> = schema
                 .get("enum")
                 .and_then(Value::as_array)
                 .map(|values| {
@@ -107,13 +128,22 @@ fn field_docs(def: &Value) -> BTreeMap<String, FieldDoc> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let field_type = if has_type(schema, "object") {
+                FieldType::Table
+            } else if has_type(schema, "array") {
+                FieldType::Array
+            } else if has_type(schema, "string") || !enum_values.is_empty() {
+                FieldType::String
+            } else {
+                FieldType::Other
+            };
             (
                 field.clone(),
                 FieldDoc {
                     description: string_field(schema, "description"),
                     enum_values,
-                    deprecated: schema.get("deprecated").and_then(Value::as_bool) == Some(true),
-                    is_table: is_object_type(schema),
+                    deprecated: is_deprecated(schema),
+                    field_type,
                 },
             )
         })
@@ -121,13 +151,18 @@ fn field_docs(def: &Value) -> BTreeMap<String, FieldDoc> {
 }
 
 /// Whether a field schema declares (possibly among other types, for an
-/// `Option<T>`) the JSON `"object"` type.
-fn is_object_type(schema: &Value) -> bool {
+/// `Option<T>`) the given JSON type.
+fn has_type(schema: &Value, wanted: &str) -> bool {
     match schema.get("type") {
-        Some(Value::String(s)) => s == "object",
-        Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("object")),
+        Some(Value::String(s)) => s == wanted,
+        Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some(wanted)),
         _ => false,
     }
+}
+
+/// Whether a schema node carries `"deprecated": true`.
+fn is_deprecated(schema: &Value) -> bool {
+    schema.get("deprecated").and_then(Value::as_bool) == Some(true)
 }
 
 /// Read a string field from a JSON object, if present.

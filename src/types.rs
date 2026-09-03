@@ -4,29 +4,62 @@ use std::path::PathBuf;
 
 /// A language/runtime ecosystem that owns one or more package managers.
 ///
-/// Used by the resolver to scope overrides — a `[pm].node = "pnpm"` entry
+/// Used by the resolver to scope overrides, a `[pm].node = "pnpm"` entry
 /// in `runner.toml` applies only when resolving for [`Ecosystem::Node`].
 /// Deno is its own ecosystem even though its package manager can also
 /// dispatch `package.json` scripts.
+///
+/// Variants use `//`, not `///`: a per-variant doc comment defeats
+/// `BTreeMap`'s closed-key-set schema optimization for `Overrides.pm_by_ecosystem`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Ecosystem {
-    /// Node.js (npm, yarn, pnpm, bun).
+    // Node.js (npm, yarn, pnpm, bun).
     Node,
-    /// Deno.
+    // Deno.
     Deno,
-    /// Python (uv, poetry, pipenv).
+    // Python (uv, poetry, pipenv).
     Python,
-    /// Rust (cargo).
+    // Rust (cargo).
     Rust,
-    /// Go.
+    // Go.
     Go,
-    /// Ruby (bundler).
+    // Ruby (bundler).
     Ruby,
-    /// PHP (composer).
+    // PHP (composer).
     Php,
 }
 
+/// Ordered by [`Self::label`] so `BTreeMap<Ecosystem, _>` keys serialize
+/// alphabetically, matching the `String`-keyed flat `info`/`list` surface.
+impl Ord for Ecosystem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.label().cmp(other.label())
+    }
+}
+
+impl PartialOrd for Ecosystem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Ecosystem {
+    /// Every variant, for tests that need the closed set (schema
+    /// assertions, serialization drift tests).
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Node,
+        Self::Deno,
+        Self::Python,
+        Self::Rust,
+        Self::Go,
+        Self::Ruby,
+        Self::Php,
+    ];
+
     /// Lower-case label used in human messages, JSON output, and
     /// override origins. Single source of truth so `doctor --json` and
     /// resolver warnings agree on the spelling.
@@ -44,50 +77,117 @@ impl Ecosystem {
 }
 
 /// A dependency manager detected via lockfile or config presence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum PackageManager {
-    /// npm — detected via `package-lock.json`.
+    /// npm, detected via `package-lock.json`.
     Npm,
-    /// Yarn — detected via `yarn.lock`.
+    /// Yarn, detected via `yarn.lock`.
     Yarn,
-    /// pnpm — detected via `pnpm-lock.yaml`.
+    /// pnpm, detected via `pnpm-lock.yaml`.
     Pnpm,
-    /// Bun — detected via `bun.lockb` or `bun.lock`.
+    /// Bun, detected via `bun.lockb` or `bun.lock`.
     Bun,
-    /// Cargo (Rust) — detected via `Cargo.toml`.
+    /// Cargo (Rust), detected via `Cargo.toml`.
     Cargo,
-    /// Deno — detected via `deno.json` / `deno.jsonc`.
+    /// Deno, detected via `deno.json` / `deno.jsonc`.
     Deno,
-    /// uv (Python) — detected via `uv.lock`.
+    /// uv (Python), detected via `uv.lock`.
     Uv,
-    /// Poetry (Python) — detected via `poetry.lock` or Poetry `pyproject.toml` markers.
+    /// Poetry (Python), detected via `poetry.lock` or Poetry `pyproject.toml` markers.
     Poetry,
-    /// Pipenv (Python) — detected via `Pipfile` / `Pipfile.lock`.
+    /// Pipenv (Python), detected via `Pipfile` / `Pipfile.lock`.
     Pipenv,
-    /// Go modules — detected via `go.mod`.
+    /// Go modules, detected via `go.mod`.
     Go,
-    /// Bundler (Ruby) — detected via `Gemfile`.
+    /// Bundler (Ruby), detected via `Gemfile`.
     Bundler,
-    /// Composer (PHP) — detected via `composer.json`.
+    /// Composer (PHP), detected via `composer.json`.
     Composer,
 }
 
+/// The JavaScript runtime a task's process tree should execute on.
+///
+/// Distinct from [`PackageManager`]: `--pm bun` says bun installs and runs
+/// scripts here, while this says which runtime the script and the binaries it
+/// invokes see. `bun run build` starts under bun but a `#!/usr/bin/env node`
+/// bin inside the script still resolves to system Node; `bun --bun run build`
+/// is what puts that bin on bun too.
+///
+/// Each variant brings its own script runner, file runner and package-exec
+/// primitive; no package manager is consulted on this path. Set, it also
+/// outranks a local file's `#!` line, which is the case the axis exists for.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum JsRuntime {
+    /// Node.js, via `node --run <script>` (Node 22+), `node <file>` and `npx`.
+    ///
+    /// `node --run` deliberately skips `pre`/`post` lifecycle scripts, which
+    /// `npm run`, `bun run` and `deno task` all execute; runner warns when the
+    /// task being dispatched has one.
+    Node,
+    /// Bun, via `bun --bun run <script>`, `bun <file>` and `bun x --bun`.
+    Bun,
+    /// Deno, via `deno task <script>` (which reads `package.json` scripts as
+    /// well as `deno.json` tasks), `deno run <file>` and `deno x`.
+    Deno,
+}
+
+impl JsRuntime {
+    /// Human-readable CLI name (e.g. `"bun"`).
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Bun => "bun",
+            Self::Deno => "deno",
+        }
+    }
+
+    /// Parse a user-supplied label (CLI flag value, env var, config field).
+    /// Surrounding whitespace is trimmed to match [`PackageManager::from_label`].
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        match label.trim() {
+            "node" => Some(Self::Node),
+            "bun" => Some(Self::Bun),
+            "deno" => Some(Self::Deno),
+            _ => None,
+        }
+    }
+
+    /// Every variant in a fixed order, for help text and error messages.
+    pub(crate) const fn all() -> &'static [Self] {
+        &[Self::Node, Self::Bun, Self::Deno]
+    }
+}
+
 /// A task runner detected via config file presence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum TaskRunner {
-    /// Turborepo — detected via `turbo.json` / `turbo.jsonc`.
+    /// Turborepo, detected via `turbo.json` / `turbo.jsonc`.
     Turbo,
-    /// Nx — detected via `nx.json`.
+    /// Nx, detected via `nx.json`.
     Nx,
-    /// GNU Make — detected via `Makefile` / `GNUmakefile` / `makefile`.
+    /// GNU Make, detected via `Makefile` / `GNUmakefile` / `makefile`.
     Make,
-    /// just — detected via case-insensitive `justfile` / `.justfile`.
+    /// just, detected via case-insensitive `justfile` / `.justfile`.
     Just,
-    /// go-task — detected via `Taskfile.yml` and variants.
+    /// go-task, detected via `Taskfile.yml` and variants. Serializes as
+    /// `"task"` (matching [`Self::label`]); `kebab-case` alone would
+    /// produce `"go-task"`, the accepted parse *alias*, not the canonical
+    /// label.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "go-task, detected via `Taskfile.yml` and variants.")
+    )]
+    #[serde(rename = "task")]
     GoTask,
-    /// mise — detected via `mise.toml` / `.mise.toml`.
+    /// mise, detected via `mise.toml` / `.mise.toml`.
     Mise,
-    /// bacon — detected via `bacon.toml`.
+    /// bacon, detected via `bacon.toml`.
     Bacon,
 }
 
@@ -108,7 +208,7 @@ pub(crate) struct Task {
     /// resolves to (e.g. `alias b := build` → `Some("build")`).
     pub alias_of: Option<String>,
     /// `Some(runner)` when this task's command body is a thin
-    /// passthrough to a task runner for a same-named target — e.g. a
+    /// passthrough to a task runner for a same-named target, e.g. a
     /// `package.json` script `"build": "just build"` records
     /// `Some(TaskRunner::Just)`. Set during detection by inspecting the
     /// actual script body, not inferred from name collisions, so real
@@ -134,7 +234,7 @@ pub(crate) enum TaskSource {
     TurboJson,
     /// `deno.json` / `deno.jsonc` `"tasks"` field.
     DenoJson,
-    /// Cargo `[alias]` table — built-ins plus user aliases merged across the
+    /// Cargo `[alias]` table, built-ins plus user aliases merged across the
     /// hierarchical `.cargo/config.toml` chain.
     CargoAliases,
     /// Go root or `cmd/<name>` package containing `package main`.
@@ -144,7 +244,7 @@ pub(crate) enum TaskSource {
     /// `mise.toml` / `.mise.toml` `[tasks.<name>]` tables (and the
     /// inline `[tasks]` flat form).
     MiseToml,
-    /// `pyproject.toml` `[project.scripts]` — PEP 621 console-script
+    /// `pyproject.toml` `[project.scripts]`, PEP 621 console-script
     /// entry points, dispatched via the detected Python PM's `run`
     /// (`uv run`, `poetry run`, `pipenv run`).
     PyprojectScripts,
@@ -176,7 +276,7 @@ pub(crate) enum DetectionWarning {
     PmMismatch {
         /// The PM the manifest declared.
         declared: PackageManager,
-        /// Which manifest field carried the declaration — `"packageManager"`
+        /// Which manifest field carried the declaration, `"packageManager"`
         /// or `"devEngines.packageManager"`. `&'static str` so it round-trips
         /// through `Display` and JSON unchanged.
         field: &'static str,
@@ -184,13 +284,13 @@ pub(crate) enum DetectionWarning {
         lockfile: PackageManager,
     },
     /// `devEngines.packageManager` declares a binary that isn't on `PATH`.
-    /// `onFail=warn` — dispatch proceeds and will fail at spawn time.
+    /// `onFail=warn`, dispatch proceeds and will fail at spawn time.
     DevEnginesBinaryMissing {
         /// The declared package manager.
         pm: PackageManager,
     },
     /// `devEngines.packageManager` version range isn't satisfied by the
-    /// installed binary. `onFail=warn` — declaration wins.
+    /// installed binary. `onFail=warn`, declaration wins.
     DevEnginesVersionMismatch {
         /// The declared package manager.
         pm: PackageManager,
@@ -238,7 +338,7 @@ pub(crate) enum DetectionWarning {
     },
     /// An env-var override (`RUNNER_PM`, `RUNNER_RUNNER`) held a value
     /// that doesn't parse, and the command chose to report it instead
-    /// of dying — `runner doctor` must be able to diagnose the broken
+    /// of dying; `runner doctor` must be able to diagnose the broken
     /// environment it exists to diagnose. Strict commands still treat
     /// the same condition as a fatal error.
     InvalidEnvOverride {
@@ -250,17 +350,7 @@ pub(crate) enum DetectionWarning {
         /// Rendered parse error, already source-prefixed.
         message: String,
     },
-    /// Two or more detected package managers install into the same
-    /// directory (e.g. `bun` and a `nodeModulesDir`-enabled `deno` both
-    /// write `node_modules/`). Running both fans out redundant installs
-    /// over a shared tree; restrict the set with `[install].pms`.
-    InstallDirCollision {
-        /// The shared install directory, e.g. `"node_modules"`.
-        dir: &'static str,
-        /// The detected PMs that target it, in detection order.
-        pms: Vec<PackageManager>,
-    },
-    /// `runner.toml` carries a key this build doesn't recognize — a typo, or
+    /// `runner.toml` carries a key this build doesn't recognize, a typo, or
     /// a section/field added by a newer `runner`. Tolerated for forward
     /// compatibility: the key is ignored and the rest of the config still
     /// applies, so a config written by one version never bricks task
@@ -270,6 +360,25 @@ pub(crate) enum DetectionWarning {
         /// Dotted path to the unrecognized key: `"github"` for an unknown
         /// section, `"chain.fast"` for an unknown field within a known one.
         path: String,
+    },
+    /// A `--runtime` / `RUNNER_RUNTIME` / `[runtime].js` override was set but
+    /// the task that won selection dispatches through a tool with no JS
+    /// runtime to choose. Surfaced so an explicit runtime is never a silent
+    /// no-op.
+    RuntimeNotApplied {
+        /// The runtime the user asked for.
+        runtime: JsRuntime,
+        /// Label of the task source that won selection (`"just"`, `"make"`).
+        source: &'static str,
+    },
+    /// `--runtime node` dispatches `node --run`, which skips `pre`/`post`
+    /// lifecycle scripts, and this task has some. `npm run`, `bun run` and
+    /// `deno task` all run them, so the same task behaves differently here.
+    NodeRunSkipsLifecycle {
+        /// The task being dispatched.
+        task: String,
+        /// The declared `pre`/`post` scripts that will not run.
+        skipped: Vec<String>,
     },
     /// `runner.toml` sets a key that still works but has a supported
     /// successor. The deprecated key keeps functioning (unless `superseded`,
@@ -301,7 +410,7 @@ impl DetectionWarning {
             Self::PathProbeFallback { .. } | Self::LegacyNpmFallbackUsed { .. } => "resolver",
             Self::TaskListUnreadable { source, .. } => source,
             Self::InvalidEnvOverride { .. } => "env",
-            Self::InstallDirCollision { .. } => "install",
+            Self::RuntimeNotApplied { .. } | Self::NodeRunSkipsLifecycle { .. } => "runtime",
             Self::UnknownConfigKey { .. } | Self::DeprecatedConfigKey { .. } => "runner.toml",
         }
     }
@@ -316,7 +425,7 @@ impl DetectionWarning {
                 field,
                 lockfile,
             } => format!(
-                "{field} declares {} but the lockfile reflects {} — declaration wins; regenerate \
+                "{field} declares {} but the lockfile reflects {} (declaration wins); regenerate \
                  the lockfile to silence this",
                 declared.label(),
                 lockfile.label(),
@@ -343,7 +452,7 @@ impl DetectionWarning {
                 let eco = ecosystem.label();
                 if others_available.is_empty() {
                     format!(
-                        "no {eco} signals matched — using {} from PATH",
+                        "no {eco} signals matched; using {} from PATH",
                         picked.label(),
                     )
                 } else {
@@ -353,7 +462,7 @@ impl DetectionWarning {
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!(
-                        "no {eco} signals matched — using {} from PATH (also available: {others})",
+                        "no {eco} signals matched; using {} from PATH (also available: {others})",
                         picked.label(),
                     )
                 }
@@ -371,21 +480,18 @@ impl DetectionWarning {
             Self::InvalidEnvOverride { var, message, .. } => {
                 format!("{var} is set but invalid and was ignored for this report: {message}")
             }
-            Self::InstallDirCollision { dir, pms } => {
-                let pms = pms
-                    .iter()
-                    .map(|pm| pm.label())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "{pms} all install into {dir}/ — running them together fans out redundant \
-                     installs over a shared tree. Restrict the set with `[install].pms` in \
-                     runner.toml (or `RUNNER_INSTALL_PMS`).",
-                )
-            }
+            Self::RuntimeNotApplied { runtime, source } => format!(
+                "--runtime {} was not applied: this dispatches through {source}, which selects no \
+                 JS runtime",
+                runtime.label(),
+            ),
+            Self::NodeRunSkipsLifecycle { task, skipped } => format!(
+                "`node --run {task}` does not run {} (npm run, bun run and deno task do)",
+                skipped.join(" or "),
+            ),
             Self::UnknownConfigKey { path } => format!(
-                "unknown key `{path}` ignored — a typo, or written by a newer runner. This build \
-                 doesn't recognize it; the rest of the config still applies.",
+                "unknown key `{path}` ignored: it may be a typo or written by a newer runner. \
+                 This build doesn't recognize it; the rest of the config still applies.",
             ),
             Self::DeprecatedConfigKey {
                 path,
@@ -430,8 +536,21 @@ pub(crate) struct ProjectContext {
     pub current_node: Option<String>,
     /// Whether the project appears to be a monorepo.
     pub is_monorepo: bool,
+    /// Which package managers materialize which install directory. A fact,
+    /// not a verdict: whether two writers sharing one directory is a problem
+    /// depends on the install set, which detection cannot know.
+    pub install_dirs: Vec<InstallDir>,
     /// Non-fatal detection issues surfaced to task-facing commands.
     pub warnings: Vec<DetectionWarning>,
+}
+
+/// One install directory and every detected package manager that writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallDir {
+    /// Path relative to the project root, e.g. `"node_modules"`.
+    pub dir: &'static str,
+    /// Writers in detection order.
+    pub writers: Vec<PackageManager>,
 }
 
 impl ProjectContext {
@@ -558,7 +677,7 @@ impl PackageManager {
     }
 
     /// Whether this PM can dispatch a script declared in `package.json`
-    /// `"scripts"` — Node ecosystem (`npm`, `yarn`, `pnpm`, `bun`) plus
+    /// `"scripts"`, Node ecosystem (`npm`, `yarn`, `pnpm`, `bun`) plus
     /// Deno (via `deno run <task>`). Used by both the resolver (to
     /// scope `--pm` overrides for Node-script resolution) and the
     /// bun-test fallback path (to answer "did the user pick a
@@ -580,7 +699,7 @@ impl PackageManager {
     /// the latter. Cargo, Go, and the Python PMs own their ecosystem's
     /// source. Bundler and Composer have no task source modeled yet, so
     /// they bias nothing. Deno is one member of this rule, not a special
-    /// case — the bias is general across every PM.
+    /// case. The bias is general across every PM.
     pub(crate) const fn owned_task_sources(self) -> &'static [TaskSource] {
         match self {
             Self::Npm | Self::Yarn | Self::Pnpm | Self::Bun => &[TaskSource::PackageJson],
@@ -680,7 +799,7 @@ impl TaskSource {
         ]
     }
 
-    /// Canonical display label shown to the user — the *tool* name where a
+    /// Canonical display label shown to the user, the *tool* name where a
     /// single tool owns the source (`"make"`, `"just"`, `"bacon"`, …), or
     /// the filename when multiple tools share the source (`"package.json"`
     /// is read by npm/yarn/pnpm/bun, so there's no single owner to name).
@@ -689,8 +808,8 @@ impl TaskSource {
     /// (`"bacon.toml"`, `"turbo.json"`); the inconsistency made the
     /// `runner list` column read like a typo. Standardizing on tool
     /// names also stops cases like `bacon.toml` claiming jobs that
-    /// actually come from `~/.config/bacon/prefs.toml` — the label
-    /// "bacon" is honest about that breadth, the label "bacon.toml"
+    /// actually come from `~/.config/bacon/prefs.toml`; the label
+    /// "bacon" is honest about that breadth. The label "bacon.toml"
     /// isn't.
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -700,7 +819,7 @@ impl TaskSource {
             Self::Taskfile => "task",
             Self::TurboJson => "turbo",
             Self::DenoJson => "deno",
-            // Synthetic source — aliases merge across the hierarchical
+            // Synthetic source, aliases merge across the hierarchical
             // `.cargo/config.toml` chain plus `$CARGO_HOME`, so no single
             // file name represents it.
             Self::CargoAliases => "cargo",
@@ -728,7 +847,10 @@ impl TaskSource {
             "task" | "Taskfile" | "go-task" => Some(Self::Taskfile),
             "turbo" | "turbo.json" | "turbo.jsonc" => Some(Self::TurboJson),
             "deno" | "deno.json" | "deno.jsonc" => Some(Self::DenoJson),
-            "cargo" => Some(Self::CargoAliases),
+            // `cargo-alias` is the schema-v3 `kind` label that `doctor
+            // --json` / `why --json` embed in task FQNs; accepting it
+            // here keeps every printed FQN runnable.
+            "cargo" | "cargo-alias" => Some(Self::CargoAliases),
             "go" | "go.mod" => Some(Self::GoPackage),
             "bacon" | "bacon.toml" => Some(Self::BaconToml),
             "mise" | "mise.toml" | ".mise.toml" => Some(Self::MiseToml),
@@ -790,7 +912,7 @@ pub(crate) fn task_source_labels() -> Vec<&'static str> {
 /// form it parses.
 ///
 /// Bare versions (`"20"`, `"20.11"`) keep prefix-at-segment-boundary
-/// semantics — a `.nvmrc` saying `20.11` means "any 20.11.x", which is
+/// semantics: a `.nvmrc` saying `20.11` means "any 20.11.x", which is
 /// narrower than the caret default the `semver` crate would apply.
 ///
 /// Anything unevaluable (`lts/*`, malformed ranges, a non-version
@@ -798,7 +920,7 @@ pub(crate) fn task_source_labels() -> Vec<&'static str> {
 /// panics and never rejects input it used to accept.
 ///
 /// A prerelease `current` (e.g. `23.0.0-nightly`) only matches a
-/// comparator that pins the same triple with a prerelease tag — the
+/// comparator that pins the same triple with a prerelease tag, the
 /// `semver` crate's gate, mirroring node-semver's default behavior.
 pub(crate) fn version_matches(expected: &str, current: &str) -> bool {
     let expected = expected.trim();
@@ -837,7 +959,7 @@ fn prefix_version_matches(expected: &str, current: &str) -> bool {
             .is_none_or(|c| c == '.')
 }
 
-/// True when `s` is a plain version literal — optionally `v`-prefixed,
+/// True when `s` is a plain version literal, optionally `v`-prefixed,
 /// then nothing but ASCII digits and dots (`20`, `20.11`, `v20.11.0`).
 /// Operators, wildcards, and named aliases (`lts/*`) all return false.
 fn bare_version(s: &str) -> bool {
@@ -852,9 +974,9 @@ fn strip_v(s: &str) -> &str {
 
 /// Evaluate `expected` as a node-semver range against `current`.
 ///
-/// Returns `None` when the outcome could not be determined — `current`
+/// Returns `None` when the outcome could not be determined, `current`
 /// isn't a version, or no `||` group both parsed and matched while at
-/// least one group was unparseable — so the caller can fall back to the
+/// least one group was unparseable, so the caller can fall back to the
 /// prefix match. A parsed-and-matching group wins immediately, letting
 /// `">=18 || lts/*"` succeed on the evaluable half.
 fn range_matches(expected: &str, current: &str) -> Option<bool> {
@@ -884,7 +1006,7 @@ fn range_matches(expected: &str, current: &str) -> Option<bool> {
 /// bound is already inclusive of its whole segment in the crate's
 /// grammar), whitespace-separated AND comparators, operators detached
 /// from their version (`>= 18`), and per-token `v` prefixes. Bare
-/// digit-leading tokens get an `=` operator — the crate would otherwise
+/// digit-leading tokens get an `=` operator; the crate would otherwise
 /// default them to caret, which is looser than node's exact-partial
 /// semantics. Wildcard tokens (`*`, `x`) pass through untouched because
 /// `=*` does not parse.
@@ -937,7 +1059,7 @@ fn split_operator(token: &str) -> (&str, &str) {
 /// Parse `current` (a `node --version`-style string with the `v`
 /// already stripped by detection) into a full [`semver::Version`],
 /// padding bare `major`/`major.minor` forms to a triple. Deliberately
-/// duplicates the padding in `tool::node::normalize_version` — `types`
+/// duplicates the padding in `tool::node::normalize_version`; `types`
 /// must not grow a dependency on `tool`.
 fn parse_current_version(current: &str) -> Option<semver::Version> {
     let padded = match current.split('.').count() {
@@ -953,6 +1075,46 @@ mod tests {
     use super::version_matches;
     use super::{DetectionWarning, PackageManager};
 
+    /// The serde `kebab-case` renames and the hand-written `label()`
+    /// methods are parallel sources of the same strings; this pins them
+    /// together so a new variant can't silently split the two surfaces
+    /// (the way `TaskRunner::GoTask` would without its explicit rename).
+    #[test]
+    fn serialized_labels_match_label_methods() {
+        use super::{Ecosystem, TaskRunner};
+        use crate::resolver::{FallbackPolicy, MismatchPolicy, ScriptPolicy};
+
+        fn json_str<T: serde::Serialize>(value: T) -> String {
+            serde_json::to_value(value)
+                .expect("enum should serialize")
+                .as_str()
+                .expect("enum should serialize as a string")
+                .to_string()
+        }
+
+        for eco in Ecosystem::ALL {
+            assert_eq!(json_str(eco), eco.label());
+        }
+        for &pm in PackageManager::all() {
+            assert_eq!(json_str(pm), pm.label());
+        }
+        for &runner in TaskRunner::all() {
+            assert_eq!(json_str(runner), runner.label());
+        }
+        for fallback in FallbackPolicy::ALL {
+            assert_eq!(json_str(fallback), fallback.label());
+        }
+        for mismatch in MismatchPolicy::ALL {
+            assert_eq!(json_str(mismatch), mismatch.label());
+        }
+        for script in ScriptPolicy::SETTABLE {
+            assert_eq!(Some(json_str(script).as_str()), script.label());
+        }
+        // Default has no user-settable label; the report surface still
+        // needs a stable spelling.
+        assert_eq!(json_str(ScriptPolicy::Default), "default");
+    }
+
     #[test]
     fn dotted_versions_match_segment_boundaries_only() {
         assert!(version_matches("20.11", "20.11.0"));
@@ -962,7 +1124,7 @@ mod tests {
     #[test]
     fn gte_range_matches_higher_versions() {
         // Regression: ">=22.22.2" used to prefix-match as "=22.22.2",
-        // warning on 22.22.3 and 25.9.0 — both satisfy the range.
+        // warning on 22.22.3 and 25.9.0, which both satisfy the range.
         assert!(version_matches(">=22.22.2", "22.22.3"));
         assert!(version_matches(">=22.22.2", "25.9.0"));
         assert!(!version_matches(">=22.22.2", "22.22.1"));

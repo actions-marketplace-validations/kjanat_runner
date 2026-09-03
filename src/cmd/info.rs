@@ -1,4 +1,4 @@
-//! `runner info` — print detected project context to stdout.
+//! `runner info`, print detected project context to stdout.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -26,17 +26,12 @@ pub(crate) fn info(
     ctx: &ProjectContext,
     overrides: &ResolutionOverrides,
     json: bool,
-    schema_version: u32,
 ) -> Result<()> {
     if json {
-        let view =
-            Project::build_with_schema(ctx, overrides, schema_version, true).into_info_view();
+        let view = Project::build_with_schema(ctx, overrides, true).into_info_view();
         println!("{}", serde_json::to_string_pretty(&view)?);
         return Ok(());
     }
-    // Human output is not schema-versioned; callers pass the current version
-    // only to keep the JSON-capable function signature narrow.
-    let _ = schema_version;
 
     super::print_warnings(ctx, overrides, None);
 
@@ -114,12 +109,12 @@ fn title_line(arg0: Option<OsString>, stdout_is_terminal: bool) -> String {
 }
 
 fn release_url() -> String {
-    format!("{REPOSITORY_URL}releases/tag/v{VERSION}")
+    format!("{REPOSITORY_URL}/releases/tag/v{VERSION}")
 }
 
 fn bin_name_from_arg0(arg0: Option<OsString>) -> String {
     // Delegate to the canonical helper so the banner presents the same
-    // `run` / `runner` identity as `--version` and `--help` — notably it
+    // `run` / `runner` identity as `--version` and `--help`; notably it
     // strips the Windows `.exe` suffix that `argv[0]` carries.
     arg0.and_then(|raw| crate::bin_name_from_arg0(&raw))
         .unwrap_or_else(|| "runner".to_string())
@@ -162,7 +157,7 @@ mod tests {
     fn title_line_wraps_label_with_osc8_when_terminal() {
         let line = title_line(Some(OsString::from("run")), true);
 
-        assert!(line.contains("\u{1b}]8;;https://github.com/kjanat/runner/\u{1b}\\"));
+        assert!(line.contains("\u{1b}]8;;https://github.com/kjanat/runner\u{1b}\\"));
         assert!(line.contains("run"));
         assert!(line.contains(&format!(
             "\u{1b}]8;;https://github.com/kjanat/runner/releases/tag/v{VERSION}\u{1b}\\{VERSION}\u{1b}]8;;\u{1b}\\"

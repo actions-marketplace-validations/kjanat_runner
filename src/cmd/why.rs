@@ -1,4 +1,4 @@
-//! `runner why <task>` — explain how a specific task name would be
+//! `runner why <task>`, explain how a specific task name would be
 //! dispatched.
 //!
 //! Walks the same source-selection chain used by `runner run`, plus the PM
@@ -6,18 +6,17 @@
 //! and reports what would happen step by step. Pairs with `runner doctor`
 //! (project-wide diagnostic) and `--explain` (one-line trace at run time).
 
-use std::path::PathBuf;
-
 use anyhow::Result;
 use colored::Colorize;
 use serde::Serialize;
 
 use crate::cmd::run::{
-    ResolvedPythonPm, allowed_runner_sources, resolve_python_pm, runner_constraint_error,
-    select_task_entry, source_depth, source_priority,
+    ResolvedPythonPm, TokenLookup, allowed_runner_sources, lookup_token, resolve_python_pm,
+    runner_constraint_error, select_task_entry, source_depth, source_priority,
 };
 use crate::resolver::{ResolutionOverrides, ResolveError, ResolvedPm, Resolver};
-use crate::types::{ProjectContext, Task, TaskSource};
+use crate::schema::labels;
+use crate::types::{JsRuntime, ProjectContext, Task, TaskSource};
 
 /// Explain how `task` would resolve in the current project.
 ///
@@ -31,21 +30,40 @@ pub(crate) fn why(
     overrides: &ResolutionOverrides,
     task: &str,
     json: bool,
-    schema_version: u32,
 ) -> Result<()> {
-    let candidates: Vec<&Task> = ctx.tasks.iter().filter(|t| t.name == task).collect();
-    let restricted: Vec<&Task> = allowed_runner_sources(overrides).map_or_else(
-        || candidates.clone(),
-        |allowed| {
+    // Interpret the token exactly like `run` does: qualified syntax
+    // (`deno:lint`), FQN (`root:package.json#name`), and the exact-name
+    // fallback for colon-named scripts all resolve here, so `why` can
+    // explain the very dispatch `run` would perform for the same token.
+    let (lookup, candidates) = lookup_token(ctx, task);
+    let TokenLookup { qualifier, .. } = lookup;
+
+    // A qualifier pins the source and outranks the runner constraint,
+    // mirroring `resolve_dispatch`.
+    let restricted: Vec<&Task> = qualifier.map_or_else(
+        || {
+            allowed_runner_sources(overrides).map_or_else(
+                || candidates.clone(),
+                |allowed| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|t| allowed.contains(&t.source))
+                        .collect()
+                },
+            )
+        },
+        |source| {
             candidates
                 .iter()
                 .copied()
-                .filter(|t| allowed.contains(&t.source))
+                .filter(|t| t.source == source)
                 .collect()
         },
     );
 
     if restricted.is_empty()
+        && qualifier.is_none()
         && let Some(reason) = runner_constraint_error(overrides, &candidates)
     {
         return Err(reason.into());
@@ -55,18 +73,7 @@ pub(crate) fn why(
 
     let pm_decision = pm_decision_for_selected(ctx, overrides, selected);
 
-    if json && schema_version >= 3 {
-        let report = build_report_v3(
-            task,
-            &candidates,
-            selected,
-            pm_decision.as_ref(),
-            overrides,
-            ctx,
-            schema_version,
-        );
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if json {
+    if json {
         let report = build_report(
             task,
             &candidates,
@@ -74,7 +81,7 @@ pub(crate) fn why(
             pm_decision.as_ref(),
             overrides,
             ctx,
-            schema_version,
+            qualifier,
         );
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -98,40 +105,6 @@ enum PmDecision {
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
-pub(super) struct WhyReport<'a> {
-    #[serde(rename = "$schema", skip_serializing_if = "str::is_empty")]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "URI of the JSON Schema that describes this payload.")
-    )]
-    schema: String,
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "Schema contract version for this JSON payload.")
-    )]
-    schema_version: u32,
-    task: &'a str,
-    candidates: Vec<WhyCandidate<'a>>,
-    selected: Option<WhyCandidate<'a>>,
-    pm_resolution: Option<PmResolution>,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize)]
-struct WhyCandidate<'a> {
-    source: &'static str,
-    source_priority: u16,
-    depth: Option<usize>,
-    display_order: u8,
-    is_alias: bool,
-    alias_of: Option<&'a str>,
-    description: Option<&'a str>,
-    passthrough_to: Option<&'static str>,
-    source_dir: Option<String>,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum PmResolution {
     Resolved {
@@ -151,12 +124,106 @@ struct WhyWarning {
     detail: String,
 }
 
+/// The forced JS runtime and whether it reaches the selected task, so a
+/// consumer can reconcile `selected.task.resolved` against the PM block.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+struct WhyRuntime {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Forced JS runtime label (`node`, `bun`, or `deno`).",
+            extend("enum" = ["node", "bun", "deno"])
+        )
+    )]
+    runtime: &'static str,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Where the runtime override came from (CLI, env, or config).")
+    )]
+    via: String,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Whether the selected task dispatches on this runtime. Null when no \
+                           task was selected."
+        )
+    )]
+    applied: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Why the runtime did not apply, or the lifecycle scripts `node --run` \
+                           will skip."
+        )
+    )]
+    note: Option<String>,
+}
+
+/// Whether a forced runtime dispatches `source` itself, so `cmd::run` skips
+/// package-manager resolution for it.
+fn runtime_supersedes_pm(overrides: &ResolutionOverrides, source: TaskSource) -> bool {
+    overrides
+        .js_runtime()
+        .is_some_and(|rt| crate::cmd::run::runtime_honors(source, rt))
+}
+
+/// The runtime block: the override plus whether it reaches `selected`.
+fn runtime_report(
+    overrides: &ResolutionOverrides,
+    selected: Option<&Task>,
+    ctx: &ProjectContext,
+) -> Option<WhyRuntime> {
+    let over = overrides.runtime.as_ref()?;
+    let runtime = over.runtime;
+    let (applied, note) = match selected {
+        Some(task) if crate::cmd::run::runtime_honors(task.source, runtime) => {
+            let note = (runtime == JsRuntime::Node)
+                .then(|| lifecycle_note(ctx, &task.name))
+                .flatten();
+            (Some(true), note)
+        }
+        Some(task) => (
+            Some(false),
+            Some(format!(
+                "{name} dispatches through {source}; runtime not applied",
+                name = task.name,
+                source = task.source.label(),
+            )),
+        ),
+        None => (None, None),
+    };
+    Some(WhyRuntime {
+        runtime: runtime.label(),
+        via: over.describe(),
+        applied,
+        note,
+    })
+}
+
+/// `node --run` omits `pre`/`post` scripts the project defines; name them.
+fn lifecycle_note(ctx: &ProjectContext, task: &str) -> Option<String> {
+    let skipped = crate::cmd::run::runtime_lifecycle_scripts(ctx, task);
+    (!skipped.is_empty())
+        .then(|| format!("node --run skips lifecycle scripts: {}", skipped.join(", ")))
+}
+
 fn pm_decision_for_selected(
     ctx: &ProjectContext,
     overrides: &ResolutionOverrides,
     selected: Option<&Task>,
 ) -> Option<PmDecision> {
     match selected.map(|task| task.source) {
+        // A forced runtime that dispatches the script reads it through its own
+        // runner, so `cmd::run` never resolves a node PM; reporting one here
+        // would describe a decision dispatch does not make.
+        Some(TaskSource::PackageJson)
+            if runtime_supersedes_pm(overrides, TaskSource::PackageJson) =>
+        {
+            None
+        }
         Some(TaskSource::PackageJson) => Some(PmDecision::Node(
             Resolver::new(ctx, overrides).resolve_node_pm(),
         )),
@@ -168,28 +235,6 @@ fn pm_decision_for_selected(
             }),
         )),
         _ => None,
-    }
-}
-
-fn build_report<'a>(
-    task: &'a str,
-    candidates: &[&'a Task],
-    selected: Option<&'a Task>,
-    pm_decision: Option<&PmDecision>,
-    overrides: &ResolutionOverrides,
-    ctx: &ProjectContext,
-    schema_version: u32,
-) -> WhyReport<'a> {
-    WhyReport {
-        schema: String::new(),
-        schema_version,
-        task,
-        candidates: candidates
-            .iter()
-            .map(|candidate| candidate_json(candidate, overrides, ctx, schema_version))
-            .collect::<Vec<_>>(),
-        selected: selected.map(|task| candidate_json(task, overrides, ctx, schema_version)),
-        pm_resolution: pm_decision.map(pm_resolution),
     }
 }
 
@@ -219,37 +264,12 @@ fn pm_resolution(decision: &PmDecision) -> PmResolution {
     }
 }
 
-fn candidate_json<'a>(
-    task: &'a Task,
-    overrides: &ResolutionOverrides,
-    ctx: &ProjectContext,
-    schema_version: u32,
-) -> WhyCandidate<'a> {
-    let depth = source_depth(ctx, task.source);
-    let depth = if depth == usize::MAX {
-        None
-    } else {
-        Some(depth)
-    };
-    WhyCandidate {
-        source: crate::schema::labels::source_label_for(task.source, schema_version),
-        source_priority: source_priority(overrides, task.source),
-        depth,
-        display_order: task.source.display_order(),
-        is_alias: task.alias_of.is_some(),
-        alias_of: task.alias_of.as_deref(),
-        description: task.description.as_deref(),
-        passthrough_to: task.passthrough_to.map(crate::types::TaskRunner::label),
-        source_dir: source_dir_for_task(task, ctx).map(|path| path.display().to_string()),
-    }
-}
-
-/// `runner why --json --schema-version 3` payload. Field order mirrors
-/// the committed `schemas/why.v3.example.json`.
+/// `runner why --json` payload. Field order mirrors the committed
+/// `schemas/why.example.json`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-pub(super) struct WhyReportV3<'a> {
+pub(super) struct WhyReport<'a> {
     #[serde(rename = "$schema", skip_serializing_if = "str::is_empty")]
     #[cfg_attr(
         feature = "schema",
@@ -277,25 +297,27 @@ pub(super) struct WhyReportV3<'a> {
     )]
     query: &'a str,
     pm_resolution: Option<PmResolution>,
-    selected: Option<WhyCandidateV3<'a>>,
-    candidates: Vec<WhyCandidateV3<'a>>,
-    decision: WhyDecisionV3,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<WhyRuntime>,
+    selected: Option<WhyCandidate<'a>>,
+    candidates: Vec<WhyCandidate<'a>>,
+    decision: WhyDecision,
 }
 
 /// One candidate: the task's identity plus how it matched the query.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct WhyCandidateV3<'a> {
-    task: WhyTaskV3<'a>,
+struct WhyCandidate<'a> {
+    task: WhyTask<'a>,
     #[serde(rename = "match")]
-    matched: WhyMatchV3<'a>,
+    matched: WhyMatch<'a>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct WhyTaskV3<'a> {
+struct WhyTask<'a> {
     name: &'a str,
     #[cfg_attr(
         feature = "schema",
@@ -315,7 +337,9 @@ struct WhyTaskV3<'a> {
     provider: &'static str,
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Task mechanism label (v3 source label, e.g. `cargo-alias`).")
+        schemars(
+            description = "Task mechanism label (structured source label, e.g. `cargo-alias`)."
+        )
     )]
     kind: &'static str,
     #[cfg_attr(
@@ -366,7 +390,7 @@ struct WhyTaskV3<'a> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct WhyMatchV3<'a> {
+struct WhyMatch<'a> {
     selector: &'a str,
     #[cfg_attr(
         feature = "schema",
@@ -383,7 +407,7 @@ struct WhyMatchV3<'a> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
-struct WhyDecisionV3 {
+struct WhyDecision {
     #[cfg_attr(
         feature = "schema",
         schemars(description = "Selection branch taken: `single-candidate`, `ranked`, \
@@ -393,48 +417,51 @@ struct WhyDecisionV3 {
     reason: String,
 }
 
-fn build_report_v3<'a>(
+fn build_report<'a>(
     query: &'a str,
     candidates: &[&'a Task],
     selected: Option<&'a Task>,
     pm_decision: Option<&PmDecision>,
     overrides: &ResolutionOverrides,
     ctx: &'a ProjectContext,
-    schema_version: u32,
-) -> WhyReportV3<'a> {
-    let candidate_v3 = |task: &'a Task| WhyCandidateV3 {
-        task: task_v3(task, ctx, pm_decision, selected, schema_version),
-        matched: match_v3(query, task, overrides, ctx),
+    qualifier: Option<TaskSource>,
+) -> WhyReport<'a> {
+    let runtime = overrides.js_runtime();
+    let candidate_report = |task: &'a Task| WhyCandidate {
+        task: task_report(task, ctx, runtime, pm_decision, selected),
+        matched: match_report(query, task, overrides, ctx),
     };
-    WhyReportV3 {
-        schema: String::new(),
-        schema_version,
+    WhyReport {
+        schema: crate::schema::schema_url("why"),
+        schema_version: crate::schema::SCHEMA_VERSION,
         kind: "runner.why",
         root: ctx.root.display().to_string(),
         query,
         pm_resolution: pm_decision.map(pm_resolution),
-        selected: selected.map(candidate_v3),
-        candidates: candidates.iter().copied().map(candidate_v3).collect(),
-        decision: decision_v3(candidates, selected),
+        runtime: runtime_report(overrides, selected, ctx),
+        selected: selected.map(candidate_report),
+        candidates: candidates.iter().copied().map(candidate_report).collect(),
+        decision: decision_report(candidates, selected, qualifier),
     }
 }
 
-fn task_v3<'a>(
+fn task_report<'a>(
     task: &'a Task,
     ctx: &'a ProjectContext,
+    runtime: Option<JsRuntime>,
     pm_decision: Option<&PmDecision>,
     selected: Option<&Task>,
-    schema_version: u32,
-) -> WhyTaskV3<'a> {
-    let kind = crate::schema::labels::source_label_for(task.source, schema_version);
+) -> WhyTask<'a> {
+    let kind = labels::structured_source_label(task.source);
     let is_selected = selected.is_some_and(|sel| std::ptr::eq(sel, task));
-    WhyTaskV3 {
+    WhyTask {
         name: &task.name,
-        fqn: crate::schema::labels::fqn(task.source, &task.name, schema_version),
+        fqn: labels::fqn(task.source, &task.name),
         provider: provider_label(task.source),
         kind,
-        source: source_dir_for_task(task, ctx).map(|path| path.display().to_string()),
-        source_pointer: source_pointer(task),
+        source: labels::source_anchor(task.source, &ctx.root)
+            .map(|path| path.display().to_string()),
+        source_pointer: labels::source_pointer(task),
         description: task.description.as_deref(),
         aliases: ctx
             .tasks
@@ -445,20 +472,20 @@ fn task_v3<'a>(
             .map(|other| other.name.as_str())
             .collect(),
         definition: task.alias_of.as_deref().or(task.run_target.as_deref()),
-        resolved: resolved_command(task, pm_decision.filter(|_| is_selected)),
+        resolved: resolved_command(task, runtime, pm_decision.filter(|_| is_selected)),
         cwd: ctx.root.display().to_string(),
         dependencies: Vec::new(),
     }
 }
 
-fn match_v3<'a>(
+fn match_report<'a>(
     selector: &'a str,
     task: &Task,
     overrides: &ResolutionOverrides,
     ctx: &ProjectContext,
-) -> WhyMatchV3<'a> {
+) -> WhyMatch<'a> {
     let depth = source_depth(ctx, task.source);
-    WhyMatchV3 {
+    WhyMatch {
         selector,
         matched_by: "name",
         depth: (depth != usize::MAX).then_some(depth),
@@ -469,9 +496,13 @@ fn match_v3<'a>(
     }
 }
 
-fn decision_v3(candidates: &[&Task], selected: Option<&Task>) -> WhyDecisionV3 {
+fn decision_report(
+    candidates: &[&Task],
+    selected: Option<&Task>,
+    qualifier: Option<TaskSource>,
+) -> WhyDecision {
     if candidates.is_empty() {
-        return WhyDecisionV3 {
+        return WhyDecision {
             strategy: "exec-fallback",
             reason: "no task matched; `runner run` would route the name through the primary \
                      package manager's exec primitive"
@@ -479,19 +510,36 @@ fn decision_v3(candidates: &[&Task], selected: Option<&Task>) -> WhyDecisionV3 {
         };
     }
     if selected.is_none() {
-        return WhyDecisionV3 {
+        // A --runner/[task_runner].prefer restriction that empties the
+        // eligible set errors out in `why()` before this function is ever
+        // called (`runner_constraint_error`); the only way to reach this
+        // branch with a non-empty `candidates` is a qualifier (`deno:x`)
+        // that doesn't match any candidate's source.
+        let reason = qualifier.map_or_else(
+            || {
+                "every candidate was filtered out by --runner/RUNNER_RUNNER restrictions"
+                    .to_string()
+            },
+            |source| {
+                format!(
+                    "candidates exist for this name, but none are registered under the `{}:` \
+                     qualifier",
+                    source.label()
+                )
+            },
+        );
+        return WhyDecision {
             strategy: "filtered",
-            reason: "every candidate was filtered out by --runner/RUNNER_RUNNER restrictions"
-                .to_string(),
+            reason,
         };
     }
     if candidates.len() == 1 {
-        return WhyDecisionV3 {
+        return WhyDecision {
             strategy: "single-candidate",
             reason: "exact task name matched one candidate".to_string(),
         };
     }
-    WhyDecisionV3 {
+    WhyDecision {
         strategy: "ranked",
         reason: format!(
             "{} candidates; lowest (source_priority, source_depth, display_order, alias-last) key \
@@ -502,8 +550,8 @@ fn decision_v3(candidates: &[&Task], selected: Option<&Task>) -> WhyDecisionV3 {
 }
 
 /// Tool family that executes tasks from this source. Distinct from the
-/// v3 `kind` label, which names the extraction mechanism.
-const fn provider_label(source: TaskSource) -> &'static str {
+/// structured `kind` label, which names the extraction mechanism.
+pub(super) const fn provider_label(source: TaskSource) -> &'static str {
     match source {
         TaskSource::PackageJson => "node",
         TaskSource::DenoJson => "deno",
@@ -519,77 +567,24 @@ const fn provider_label(source: TaskSource) -> &'static str {
     }
 }
 
-/// Key path (structured configs) or target name (flat files) locating
-/// the task inside its source file.
-fn source_pointer(task: &Task) -> Option<String> {
-    let name = &task.name;
-    match task.source {
-        TaskSource::CargoAliases => Some(format!("alias.{name}")),
-        TaskSource::PackageJson => Some(format!("scripts.{name}")),
-        TaskSource::DenoJson
-        | TaskSource::TurboJson
-        | TaskSource::Taskfile
-        | TaskSource::MiseToml => Some(format!("tasks.{name}")),
-        TaskSource::BaconToml => Some(format!("jobs.{name}")),
-        TaskSource::PyprojectScripts => Some(format!("project.scripts.{name}")),
-        TaskSource::Makefile | TaskSource::Justfile => Some(name.clone()),
-        TaskSource::GoPackage => None,
-    }
-}
-
-/// Effective command preview for the candidate. Sources with a fixed
-/// executing binary render deterministically; `package.json` and
-/// `pyproject.toml` scripts depend on PM resolution, which `why` only
-/// performs for the selected task — other candidates report null.
-fn resolved_command(task: &Task, pm_decision: Option<&PmDecision>) -> Option<String> {
-    let name = &task.name;
-    match task.source {
-        TaskSource::CargoAliases => Some(task.alias_of.as_deref().map_or_else(
-            || format!("cargo {name}"),
-            |expansion| format!("cargo {expansion}"),
-        )),
-        TaskSource::DenoJson => Some(format!("deno task {name}")),
-        TaskSource::TurboJson => Some(format!("turbo run {name}")),
-        TaskSource::Makefile => Some(format!("make {name}")),
-        TaskSource::Justfile => Some(format!("just {name}")),
-        TaskSource::Taskfile => Some(format!("task {name}")),
-        TaskSource::BaconToml => Some(format!("bacon {name}")),
-        TaskSource::MiseToml => Some(format!("mise run {name}")),
-        TaskSource::GoPackage => Some(format!(
-            "go run {target}",
-            target = task.run_target.as_deref().unwrap_or(name)
-        )),
-        TaskSource::PackageJson => match pm_decision {
-            Some(PmDecision::Node(Ok(decision))) => {
-                Some(format!("{pm} run {name}", pm = decision.pm.label()))
-            }
-            _ => None,
-        },
-        TaskSource::PyprojectScripts => match pm_decision {
-            Some(PmDecision::Python(Ok(decision))) => {
-                Some(format!("{pm} run {name}", pm = decision.pm.label()))
-            }
-            _ => None,
-        },
-    }
-}
-
-fn source_dir_for_task(task: &Task, ctx: &ProjectContext) -> Option<PathBuf> {
-    use crate::tool;
-
-    match task.source {
-        TaskSource::PackageJson => tool::node::find_manifest_upwards(&ctx.root),
-        TaskSource::DenoJson => tool::deno::find_config_upwards(&ctx.root),
-        TaskSource::TurboJson => tool::turbo::find_config(&ctx.root),
-        TaskSource::Makefile => tool::files::find_first(&ctx.root, tool::make::FILENAMES),
-        TaskSource::Justfile => tool::just::find_file(&ctx.root),
-        TaskSource::Taskfile => tool::files::find_first(&ctx.root, tool::go_task::FILENAMES),
-        TaskSource::CargoAliases => tool::cargo_aliases::find_anchor(&ctx.root),
-        TaskSource::GoPackage => tool::go_pm::find_file(&ctx.root),
-        TaskSource::BaconToml => tool::files::find_first(&ctx.root, tool::bacon::FILENAMES),
-        TaskSource::MiseToml => tool::mise::find_file(&ctx.root),
-        TaskSource::PyprojectScripts => tool::python::find_pyproject_upwards(&ctx.root),
-    }
+/// Effective command preview for the candidate. `why` only resolves the
+/// PM for the selected task; other candidates report null. Delegates the
+/// per-source dispatch to [`labels::resolved_command`], shared with
+/// `doctor`.
+fn resolved_command(
+    task: &Task,
+    runtime: Option<JsRuntime>,
+    pm_decision: Option<&PmDecision>,
+) -> Option<String> {
+    let node_pm = match pm_decision {
+        Some(PmDecision::Node(Ok(decision))) => Some(decision.pm.label()),
+        _ => None,
+    };
+    let python_pm = match pm_decision {
+        Some(PmDecision::Python(Ok(decision))) => Some(decision.pm.label()),
+        _ => None,
+    };
+    labels::resolved_command(task, runtime, node_pm, python_pm)
 }
 
 fn print_human(
@@ -621,7 +616,7 @@ fn print_human(
     for c in candidates {
         let depth = source_depth(ctx, c.source);
         let depth_label = if depth == usize::MAX {
-            "—".to_string()
+            "-".to_string()
         } else {
             depth.to_string()
         };
@@ -675,13 +670,31 @@ fn print_human(
             PmDecision::Python(Err(err)) => println!("  {} {err}", "error:".red().bold()),
         }
     }
+
+    if let Some(rt) = runtime_report(overrides, selected, ctx) {
+        println!();
+        println!("{}", "Runtime".bold());
+        println!("  {}", rt.via);
+        match rt.applied {
+            Some(true) => match &rt.note {
+                Some(note) => println!("  {} {note}", "warn:".yellow().bold()),
+                None => println!("  {}", "applied to the selected task".dimmed()),
+            },
+            Some(false) => {
+                if let Some(note) = &rt.note {
+                    println!("  {} {note}", "not applied:".yellow().bold());
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{PmDecision, build_report, build_report_v3, pm_decision_for_selected, why};
+    use super::{PmDecision, build_report, pm_decision_for_selected, why};
     use crate::resolver::{DiagnosticFlags, ResolutionOverrides};
     use crate::types::{PackageManager, ProjectContext, Task, TaskSource};
 
@@ -694,6 +707,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -712,14 +726,8 @@ mod tests {
     #[test]
     fn why_handles_missing_task() {
         let ctx = context(vec![]);
-        why(
-            &ctx,
-            &ResolutionOverrides::default(),
-            "build",
-            true,
-            crate::schema::CURRENT_VERSION,
-        )
-        .expect("why should succeed even when task is missing");
+        why(&ctx, &ResolutionOverrides::default(), "build", true)
+            .expect("why should succeed even when task is missing");
     }
 
     #[test]
@@ -728,98 +736,77 @@ mod tests {
             task("build", TaskSource::PackageJson),
             task("build", TaskSource::Justfile),
         ]);
-        let version = crate::schema::CURRENT_VERSION;
-        why(
-            &ctx,
-            &ResolutionOverrides::default(),
-            "build",
-            true,
-            version,
-        )
-        .expect("json should succeed");
-        why(
-            &ctx,
-            &ResolutionOverrides::default(),
-            "build",
-            false,
-            version,
-        )
-        .expect("human should succeed");
+        why(&ctx, &ResolutionOverrides::default(), "build", true).expect("json should succeed");
+        why(&ctx, &ResolutionOverrides::default(), "build", false).expect("human should succeed");
     }
 
     #[test]
     fn why_rejects_runner_constraint_mismatch() {
         let ctx = context(vec![task("build", TaskSource::PackageJson)]);
         let overrides = ResolutionOverrides::from_cli_and_env(
-            None,
-            Some("just"),
-            None,
-            None,
+            crate::resolver::CliOverrides {
+                runner: Some("just"),
+                ..crate::resolver::CliOverrides::default()
+            },
             DiagnosticFlags::default(),
             crate::cli::ChainFailureFlags::default(),
             None,
         )
         .expect("runner override should parse");
 
-        let err = why(
-            &ctx,
-            &overrides,
-            "build",
-            true,
-            crate::schema::CURRENT_VERSION,
-        )
-        .expect_err("why should mirror run runner constraints");
+        let err = why(&ctx, &overrides, "build", true)
+            .expect_err("why should mirror run runner constraints");
 
         assert!(format!("{err}").contains("no candidate task is registered"));
     }
 
     #[test]
-    fn why_pyproject_script_reports_detected_python_pm() {
-        let mut ctx = context(vec![task("greenpy", TaskSource::PyprojectScripts)]);
-        ctx.package_managers.push(PackageManager::Uv);
+    fn why_pyproject_script_reports_python_pm_override() {
+        let ctx = context(vec![task("greenpy", TaskSource::PyprojectScripts)]);
+        let overrides = ResolutionOverrides::from_cli_and_env(
+            crate::resolver::CliOverrides {
+                pm: Some("uv"),
+                ..crate::resolver::CliOverrides::default()
+            },
+            DiagnosticFlags::default(),
+            crate::cli::ChainFailureFlags::default(),
+            None,
+        )
+        .expect("PM override should parse");
         let selected = ctx.tasks.first();
-        let pm_decision = pm_decision_for_selected(&ctx, &ResolutionOverrides::default(), selected)
+        let pm_decision = pm_decision_for_selected(&ctx, &overrides, selected)
             .expect("pyproject task should resolve PM diagnostics");
 
-        let report = build_report(
-            "greenpy",
-            &[&ctx.tasks[0]],
-            selected,
-            Some(&pm_decision),
-            &ResolutionOverrides::default(),
-            &ctx,
-            crate::schema::CURRENT_VERSION,
-        );
-        let report = serde_json::to_value(report).expect("why report should serialize");
-
-        assert_eq!(report["pm_resolution"]["pm"], serde_json::json!("uv"));
-        assert!(
-            report["pm_resolution"]["via"]
-                .as_str()
-                .is_some_and(|via| via.contains("detected Python project"))
-        );
+        match pm_decision {
+            PmDecision::Python(Ok(decision)) => {
+                assert_eq!(decision.pm, PackageManager::Uv);
+                assert!(decision.describe().contains("--pm"));
+            }
+            PmDecision::Python(Err(err)) => panic!("override should resolve: {err}"),
+            PmDecision::Node(_) => panic!("pyproject script should use Python PM resolver"),
+        }
     }
 
     #[test]
-    fn v3_report_describes_cargo_alias_like_the_committed_example() {
+    fn report_describes_cargo_alias_like_the_committed_example() {
         let mut alias = task("t", TaskSource::CargoAliases);
         alias.alias_of = Some("test".to_string());
         let ctx = context(vec![alias]);
         let candidates = vec![&ctx.tasks[0]];
         let selected = ctx.tasks.first();
 
-        let report = build_report_v3(
+        let report = build_report(
             "t",
             &candidates,
             selected,
             None,
             &ResolutionOverrides::default(),
             &ctx,
-            3,
+            None,
         );
-        let json = serde_json::to_value(&report).expect("v3 report should serialize");
+        let json = serde_json::to_value(&report).expect("report should serialize");
 
-        assert_eq!(json["schema_version"], 3);
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["kind"], "runner.why");
         assert_eq!(json["query"], "t");
         assert_eq!(json["pm_resolution"], serde_json::Value::Null);
@@ -848,18 +835,18 @@ mod tests {
     }
 
     #[test]
-    fn v3_report_uses_exec_fallback_decision_when_nothing_matches() {
+    fn report_uses_exec_fallback_decision_when_nothing_matches() {
         let ctx = context(vec![]);
-        let report = build_report_v3(
+        let report = build_report(
             "nope",
             &[],
             None,
             None,
             &ResolutionOverrides::default(),
             &ctx,
-            3,
+            None,
         );
-        let json = serde_json::to_value(&report).expect("v3 report should serialize");
+        let json = serde_json::to_value(&report).expect("report should serialize");
 
         assert_eq!(json["selected"], serde_json::Value::Null);
         assert_eq!(json["candidates"], serde_json::json!([]));
@@ -867,27 +854,62 @@ mod tests {
     }
 
     #[test]
-    fn v3_report_ranks_multiple_candidates() {
+    fn report_describes_qualifier_mismatch_as_filtered_not_runner_restricted() {
+        // `why deno:build` when "build" exists elsewhere but not under
+        // deno.json: `candidates` still lists the same-named tasks
+        // (useful diagnostic, `lookup_token` surfaces them precisely so
+        // this case is explainable), but nothing is eligible under the
+        // `deno:` qualifier, so `selected` is None. The "filtered" reason
+        // must name the qualifier, not blame a --runner restriction that
+        // was never set.
         let ctx = context(vec![
             task("build", TaskSource::PackageJson),
             task("build", TaskSource::Justfile),
         ]);
         let candidates: Vec<&Task> = ctx.tasks.iter().collect();
-        let report = build_report_v3(
+
+        let report = build_report(
+            "deno:build",
+            &candidates,
+            None,
+            None,
+            &ResolutionOverrides::default(),
+            &ctx,
+            Some(TaskSource::DenoJson),
+        );
+        let json = serde_json::to_value(&report).expect("report should serialize");
+
+        assert_eq!(json["selected"], serde_json::Value::Null);
+        assert_eq!(json["candidates"].as_array().map(Vec::len), Some(2));
+        assert_eq!(json["decision"]["strategy"], "filtered");
+        assert_eq!(
+            json["decision"]["reason"],
+            "candidates exist for this name, but none are registered under the `deno:` qualifier"
+        );
+    }
+
+    #[test]
+    fn report_ranks_multiple_candidates() {
+        let ctx = context(vec![
+            task("build", TaskSource::PackageJson),
+            task("build", TaskSource::Justfile),
+        ]);
+        let candidates: Vec<&Task> = ctx.tasks.iter().collect();
+        let report = build_report(
             "build",
             &candidates,
             ctx.tasks.first(),
             None,
             &ResolutionOverrides::default(),
             &ctx,
-            3,
+            None,
         );
-        let json = serde_json::to_value(&report).expect("v3 report should serialize");
+        let json = serde_json::to_value(&report).expect("report should serialize");
 
         assert_eq!(json["decision"]["strategy"], "ranked");
         assert_eq!(json["candidates"].as_array().map(Vec::len), Some(2));
         // package.json resolved depends on PM resolution, which only the
-        // selected task gets — and no PM decision was passed here.
+        // selected task gets, and no PM decision was passed here.
         assert_eq!(
             json["candidates"][0]["task"]["resolved"],
             serde_json::Value::Null
@@ -896,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_report_resolves_selected_pyproject_script_through_python_pm() {
+    fn report_resolves_selected_pyproject_script_through_python_pm() {
         let mut ctx = context(vec![task("greenpy", TaskSource::PyprojectScripts)]);
         ctx.package_managers.push(PackageManager::Uv);
         let selected = ctx.tasks.first();
@@ -904,16 +926,16 @@ mod tests {
             .expect("pyproject task should resolve PM diagnostics");
         let candidates = vec![&ctx.tasks[0]];
 
-        let report = build_report_v3(
+        let report = build_report(
             "greenpy",
             &candidates,
             selected,
             Some(&pm_decision),
             &ResolutionOverrides::default(),
             &ctx,
-            3,
+            None,
         );
-        let json = serde_json::to_value(&report).expect("v3 report should serialize");
+        let json = serde_json::to_value(&report).expect("report should serialize");
 
         assert_eq!(json["selected"]["task"]["provider"], "python");
         assert_eq!(json["selected"]["task"]["resolved"], "uv run greenpy");
@@ -923,54 +945,131 @@ mod tests {
         );
     }
 
+    fn runtime_overrides(label: &str) -> ResolutionOverrides {
+        ResolutionOverrides::from_cli_and_env(
+            crate::resolver::CliOverrides {
+                runtime: Some(label),
+                ..crate::resolver::CliOverrides::default()
+            },
+            DiagnosticFlags::default(),
+            crate::cli::ChainFailureFlags::default(),
+            None,
+        )
+        .expect("runtime override should parse")
+    }
+
     #[test]
-    fn v3_report_collects_sibling_aliases() {
+    fn forced_runtime_previews_the_runtime_command_not_the_pm_command() {
+        let ctx = context(vec![task("build", TaskSource::PackageJson)]);
+        let overrides = runtime_overrides("bun");
+        let selected = ctx.tasks.first();
+        // A forced runtime supersedes PM resolution, exactly as dispatch does.
+        let pm_decision = pm_decision_for_selected(&ctx, &overrides, selected);
+        assert!(pm_decision.is_none(), "runtime must suppress PM resolution");
+
+        let report = build_report(
+            "build",
+            &[&ctx.tasks[0]],
+            selected,
+            None,
+            &overrides,
+            &ctx,
+            None,
+        );
+        let json = serde_json::to_value(&report).expect("report should serialize");
+
+        assert_eq!(json["selected"]["task"]["resolved"], "bun --bun run build");
+        assert_eq!(json["pm_resolution"], serde_json::Value::Null);
+        assert_eq!(json["runtime"]["runtime"], "bun");
+        assert_eq!(json["runtime"]["applied"], true);
+        assert!(
+            json["runtime"]["via"]
+                .as_str()
+                .is_some_and(|v| v.contains("--runtime"))
+        );
+    }
+
+    #[test]
+    fn node_runtime_preview_notes_the_skipped_lifecycle_scripts() {
+        let ctx = context(vec![
+            task("build", TaskSource::PackageJson),
+            task("prebuild", TaskSource::PackageJson),
+        ]);
+        let overrides = runtime_overrides("node");
+        let selected = ctx.tasks.first();
+
+        let report = build_report(
+            "build",
+            &[&ctx.tasks[0]],
+            selected,
+            None,
+            &overrides,
+            &ctx,
+            None,
+        );
+        let json = serde_json::to_value(&report).expect("report should serialize");
+
+        assert_eq!(json["selected"]["task"]["resolved"], "node --run build");
+        assert_eq!(json["runtime"]["applied"], true);
+        assert!(
+            json["runtime"]["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("prebuild")),
+            "node runtime must name the lifecycle script it skips: {}",
+            json["runtime"]["note"]
+        );
+    }
+
+    #[test]
+    fn forced_runtime_reports_not_applied_for_a_source_it_cannot_honour() {
+        let ctx = context(vec![task("build", TaskSource::Justfile)]);
+        let overrides = runtime_overrides("bun");
+        let selected = ctx.tasks.first();
+
+        let report = build_report(
+            "build",
+            &[&ctx.tasks[0]],
+            selected,
+            None,
+            &overrides,
+            &ctx,
+            None,
+        );
+        let json = serde_json::to_value(&report).expect("report should serialize");
+
+        // The justfile command is untouched; the runtime block says why.
+        assert_eq!(json["selected"]["task"]["resolved"], "just build");
+        assert_eq!(json["runtime"]["applied"], false);
+        assert!(
+            json["runtime"]["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("just") && n.contains("not applied")),
+            "note must name the source that won: {}",
+            json["runtime"]["note"]
+        );
+    }
+
+    #[test]
+    fn report_collects_sibling_aliases() {
         let mut shortcut = task("f", TaskSource::Justfile);
         shortcut.alias_of = Some("fmt".to_string());
         let ctx = context(vec![task("fmt", TaskSource::Justfile), shortcut]);
         let candidates = vec![&ctx.tasks[0]];
 
-        let report = build_report_v3(
+        let report = build_report(
             "fmt",
             &candidates,
             ctx.tasks.first(),
             None,
             &ResolutionOverrides::default(),
             &ctx,
-            3,
+            None,
         );
-        let json = serde_json::to_value(&report).expect("v3 report should serialize");
+        let json = serde_json::to_value(&report).expect("report should serialize");
 
         assert_eq!(
             json["selected"]["task"]["aliases"],
             serde_json::json!(["f"])
         );
-    }
-
-    #[test]
-    fn why_pyproject_script_reports_python_pm_override() {
-        let ctx = context(vec![task("greenpy", TaskSource::PyprojectScripts)]);
-        let overrides = ResolutionOverrides::from_cli_and_env(
-            Some("uv"),
-            None,
-            None,
-            None,
-            DiagnosticFlags::default(),
-            crate::cli::ChainFailureFlags::default(),
-            None,
-        )
-        .expect("PM override should parse");
-        let selected = ctx.tasks.first();
-        let pm_decision = pm_decision_for_selected(&ctx, &overrides, selected)
-            .expect("pyproject task should resolve PM diagnostics");
-
-        match pm_decision {
-            PmDecision::Python(Ok(decision)) => {
-                assert_eq!(decision.pm, PackageManager::Uv);
-                assert!(decision.describe().contains("--pm"));
-            }
-            PmDecision::Python(Err(err)) => panic!("override should resolve: {err}"),
-            PmDecision::Node(_) => panic!("pyproject script should use Python PM resolver"),
-        }
     }
 }

@@ -1,3 +1,22 @@
+# Tag-push (v*) pipeline. Scripts: .github/scripts/<workflow>.sh <subcommand>.
+#
+#   verify (also PRs/master) ── one `runner install` chain: fmt, lint, test
+#     ├─ create-release ─────── draft GH release + notes
+#     │    ├─ man ───────────── release assets + artifact `man-pages`
+#     │    └─ upload-assets ─── per-target build matrix (needs: matrix);
+#     │                         release.sh package-asset|verify-asset
+#     └─ matrix ─────────────── build matrix from npm/targets.json
+#   build-dist (needs: upload-assets, man)
+#     └─ release.sh download-archives → verify-checksums → build-npm-packages;
+#        smoke; artifact `dist` (tarred: keeps exec bits)
+#   publish-release (needs: build-dist) ── draft → published
+#     ├─ call-npm-release ──→ npm-release.yml: setup (npm.sh smoke|derive)
+#     │                        → per-package publish matrix → facade (npm.sh publish)
+#     ├─ call-aur-release ──→ aur-release.yml: aur.sh prepare → AUR push
+#     ├─ call-docker-release → docker-release.yml: docker.sh prepare|build|verify
+#     │                        → Docker Hub + GHCR multi-arch manifest
+#     └─ call-crates-release → crates-release.yml: `man-pages` artifact → cargo publish
+---
 name: release
 run-name: "${{ case(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'), format('release {0}', github.ref_name), github.event_name == 'pull_request', format('verify PR #{0}', github.event.pull_request.number), format('verify {0}', github.ref_name)) }}"
 on: { pull_request: null, push: { branches: [master], tags: [v*] } }
@@ -17,15 +36,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { save-if: "${{ github.event_name != 'pull_request' }}" }
       # dprint's rustfmt exec formatter installs a nightly toolchain via its
-      # setupCommand; cold that costs ~4min/run. Cache the toolchain + dprint's
-      # plugin/setup state so it installs once. restore-keys serves a slightly
-      # stale nightly on config change rather than reinstalling from scratch.
+      # setupCommand; cold that costs ~4min/run. Cache the toolchain so it
+      # installs once. restore-keys serves a slightly stale nightly on config
+      # change rather than reinstalling from scratch. The dprint binary and its
+      # WASM plugin store are install-dprint's job, not this cache's.
       - uses: actions/cache@v6
         with:
           path: |
             ~/.rustup/toolchains
             ~/.rustup/update-hashes
-            ~/.cache/dprint
           key: fmt-tools-${{ runner.os }}-${{ hashFiles('.dprint.jsonc', 'rustfmt.toml', '.cargo/config.toml') }}
           restore-keys: fmt-tools-${{ runner.os }}-
       # Install every tool runner / package manager we claim to support, so tests
@@ -35,13 +54,16 @@ jobs:
       # php+composer already ship on the ubuntu-latest image; cargo from the
       # toolchain above.
       - uses: taiki-e/install-action@v2
-        with: { tool: "just,uv,bacon,tombi,dprint" }
-      - run: printf 'MISE_TOML<<TOML\n%s\nTOML\n' "$(yq -o toml -p json <<<"$MISE" | dprint fmt --stdin toml)" | tee -a "${GITHUB_ENV}"
+        with: { tool: "just,uv,bacon,tombi,shellcheck" }
+      - uses: kjanat/install-dprint@v2
+      - run: |
+          mise_toml="$(yq -o toml -p json <<<"${MISE}")"
+          mise_toml="$(dprint fmt --stdin toml <<<"${mise_toml}")"
+          printf 'MISE_TOML<<TOML\n%s\nTOML\n' "${mise_toml}" | tee -a "${GITHUB_ENV}"
       - uses: jdx/mise-action@v4
         with: { mise_toml: "${{ env.MISE_TOML }}" }
-      - run: dprint check
-      - run: cargo lint
-      - run: cargo test
+      - uses: ./
+      - run: runner --pm bun install --frozen -sk fmt:check just:lint-sh cargo:lint cargo:test typecheck test:facade
 
   create-release:
     name: create draft release
@@ -109,7 +131,7 @@ jobs:
         with: { sparse-checkout: npm/targets.json, sparse-checkout-cone-mode: false, persist-credentials: false }
 
       - id: gen
-        # `target: .rust` is mandatory — taiki-e and build-packages.ts both
+        # `target: .rust` is mandatory; taiki-e and build-packages.ts both
         # derive the asset filename `runner-<tag>-<rust>.tar.gz` from it.
         # `vm`-typed targets need a dedicated job; filtered out here.
         run: |
@@ -169,6 +191,38 @@ jobs:
           include: README.md,LICENSE
           locked: true
 
+      # Android's linker only executes ET_DYN with /system/bin/linker64 as
+      # interpreter; guard the artifact against regressing into something
+      # Termux can't run.
+      - name: assert Android binaries are bionic-loadable
+        if: matrix.target == 'aarch64-linux-android'
+        shell: bash
+        env:
+          BIN_DIR: target/aarch64-linux-android/release
+        run: |
+          set -euo pipefail
+
+          for bin in runner run; do
+            path="${BIN_DIR}/${bin}"
+
+            test -x "${path}"
+
+            type="$(
+              readelf -hW "${path}" |
+                awk '$1 == "Type:" { print $2; exit }'
+            )"
+            test "${type}" = DYN || {
+              echo "::error file=${path}::expected ELF ET_DYN, got ${type:-unknown}"
+              exit 1
+            }
+
+            readelf -lW "${path}" |
+              grep -Fq '[Requesting program interpreter: /system/bin/linker64]' || {
+                echo "::error file=${path}::missing Android /system/bin/linker64 interpreter"
+                exit 1
+              }
+          done
+
       # Tier-3: build/archive/upload manually since upload-rust-binary-action
       # can't inject `-Z build-std`.
       - name: build (cargo + -Z build-std)
@@ -182,48 +236,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
           BIN_DIR: ${{ github.workspace }}/target/${{ matrix.target }}/release
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/build/package-release-asset.sh"
+        run: bash .github/scripts/release.sh package-asset
 
       # A leg can report success while uploading nothing (observed: taiki-e
       # action no-ops on windows-11-arm). Fail loudly here so the empty leg
       # goes red at the source instead of ENOENT-ing later in build-dist.
-      # `shell: bash` is required: this is the only script step that runs across
-      # the full matrix, and Windows legs default to pwsh, where `${GITHUB_WORKSPACE}`
-      # is not an env expansion — the path collapsed and bash ENOENT'd (exit 1).
-      # Under git-bash it expands, matching how the other legs invoke scripts.
+      # `shell: bash` is required: Windows legs default to pwsh otherwise.
       - name: verify asset uploaded
         shell: bash
         env: { GH_TOKEN: "${{ github.token }}", TARGET: "${{ matrix.target }}" }
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/build/verify-asset-uploaded.sh"
+        run: bash .github/scripts/release.sh verify-asset
 
   build-dist:
     name: build dist
     needs: [upload-assets, man]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    permissions: { contents: write } # contents: write — drafts are invisible to read-only tokens.
+    permissions: { contents: write } # contents: write, drafts are invisible to read-only tokens.
     env: { RELEASE_TAG: "${{ github.ref_name }}" }
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with: { node-version: latest }
 
       - name: download release archives
         env: { GH_TOKEN: "${{ github.token }}" }
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/build/download-release-archives.sh"
+        run: bash .github/scripts/release.sh download-archives
 
       - name: download man pages
         uses: actions/download-artifact@v8
         with: { name: man-pages, path: man }
 
       - name: verify checksums
-        working-directory: npm/downloads
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/build/verify-checksum.sh"
+        run: bash .github/scripts/release.sh verify-checksums
 
       - name: build npm packages
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/build/build-npm-packages.sh"
+        run: bash .github/scripts/release.sh build-npm-packages
 
       - name: add bin dir to path
         run: echo "${GITHUB_WORKSPACE}/npm/dist/linux-x64-gnu/bin" >> "${GITHUB_PATH}"
@@ -233,9 +283,12 @@ jobs:
         shell: pwsh
         run: "& (gcm runner -CommandType Application).Path --version"
 
+      - name: tar dist (preserve file modes)
+        run: tar -cf npm/dist.tar -C npm dist
+
       - name: upload npm/dist artifact
         uses: actions/upload-artifact@v7
-        with: { name: dist, path: npm/dist/, retention-days: 14, if-no-files-found: error }
+        with: { name: dist, path: npm/dist.tar, retention-days: 14, if-no-files-found: error }
 
   # Flip draft→published once binaries + dist are in place.
   publish-release:
@@ -254,21 +307,29 @@ jobs:
     permissions: { contents: read, id-token: write, actions: read }
     uses: ./.github/workflows/npm-release.yml
     with: { tag: "${{ github.ref_name }}", run-id: "${{ github.run_id }}" }
-    secrets: inherit
 
   call-aur-release:
     name: aur publish
     needs: [publish-release]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.AUR_BLOCKED == 'false'
     permissions: { contents: read }
     uses: ./.github/workflows/aur-release.yml
-    with: { tag: "${{ github.ref_name }}" }
     secrets: inherit
+    with: { tag: "${{ github.ref_name }}" }
+
+  call-docker-release:
+    name: docker publish
+    needs: [publish-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions: { contents: read, packages: write, actions: read }
+    uses: ./.github/workflows/docker-release.yml
+    secrets: inherit
+    with: { tag: "${{ github.ref_name }}", run-id: "${{ github.run_id }}" }
 
   call-crates-release:
     name: crates publish
     needs: [publish-release]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    permissions: { contents: read, id-token: write }
+    permissions: { contents: read, id-token: write, actions: read }
     uses: ./.github/workflows/crates-release.yml
-    with: { tag: "${{ github.ref_name }}" }
+    with: { tag: "${{ github.ref_name }}", run-id: "${{ github.run_id }}" }

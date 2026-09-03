@@ -76,7 +76,7 @@ fn env_suffix(var: &str) -> String {
 /// Cyan-styled env-var suffix for `--dir`. Kept alongside [`PM_HELP`] /
 /// [`RUNNER_HELP`] rather than as a plain `format!` inline in the doc
 /// comment so the `--dir` flag renders identically to every other flag's
-/// `[env: VAR]` suffix — clap's own `env = "..."` attribute would style
+/// `[env: VAR]` suffix; clap's own `env = "..."` attribute would style
 /// it differently and also print the variable's *current* value (e.g.
 /// `[env: RUNNER_DIR=]` when set-but-empty), which the other flags never
 /// do since their env fallback lives at the call site, not in clap.
@@ -114,6 +114,57 @@ static RUNNER_HELP: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Comma-joined, cyan-styled list of every [`JsRuntime`] label.
+/// Lazy-built for the same reason as [`PM_HELP`].
+static RUNTIME_HELP: LazyLock<String> = LazyLock::new(|| {
+    let joined = crate::types::JsRuntime::all()
+        .iter()
+        .map(|r| r.label())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Force JS runtime ({joined}) {}",
+        env_suffix("RUNNER_RUNTIME")
+    )
+});
+
+/// Long-form `--runtime` help. Names each runtime's script runner and exec
+/// primitive, and the one behavioural difference between them a user cannot
+/// discover from the flag name.
+static RUNTIME_LONG_HELP: LazyLock<String> = LazyLock::new(|| {
+    [
+        RUNTIME_HELP.as_str(),
+        "",
+        "Selects the runtime a task's process tree executes on, separately from --pm. Each \
+         runtime brings its own script runner, file runner and package-exec primitive; no package \
+         manager is consulted:",
+        "",
+        &format!(
+            "  {}  node --run <task>     node <file>       npx",
+            cyan_str("node")
+        ),
+        &format!(
+            "  {}   bun --bun run <task>  bun <file>        bun x --bun",
+            cyan_str("bun")
+        ),
+        &format!(
+            "  {}  deno task <task>      deno run <file>   deno x",
+            cyan_str("deno")
+        ),
+        "",
+        "An explicit runtime also outranks a local file's #! line, so `--runtime bun ./cli.js` \
+         runs a node-shebanged file on bun.",
+        "",
+        "`node --run` does not execute pre/post lifecycle scripts, which npm run, bun run and \
+         deno task all do; runner warns when the dispatched task has one. Anything after `--` \
+         goes to the script and is never read as a node option.",
+        "",
+        "A task from a source that cannot select a runtime (make, just, Taskfile, turbo, cargo, \
+         …) warns instead of dropping the request silently.",
+    ]
+    .join("\n")
+});
+
 /// Sort aliases after all real recipes in completion candidates by offsetting
 /// their display order beyond any realistic [`TaskSource::display_order`] value.
 const ALIAS_DISPLAY_ORDER_OFFSET: usize = 100;
@@ -128,15 +179,16 @@ mod help_order {
     pub(super) const CHAIN_FAILURE: usize = 40;
     pub(super) const PM: usize = 100;
     pub(super) const RUNNER: usize = 101;
-    pub(super) const FALLBACK: usize = 102;
-    pub(super) const ON_MISMATCH: usize = 103;
+    pub(super) const RUNTIME: usize = 102;
+    pub(super) const FALLBACK: usize = 103;
+    pub(super) const ON_MISMATCH: usize = 104;
     pub(super) const EXPLAIN: usize = 200;
     pub(super) const NO_WARNINGS: usize = 201;
     pub(super) const QUIET: usize = 202;
     pub(super) const SCHEMA_VERSION: usize = 203;
 }
 /// Produce [`CompletionCandidate`]s for every detected task in the current
-/// directory. Called lazily by clap's runtime completion engine — only runs
+/// directory. Called lazily by clap's runtime completion engine, only runs
 /// when the shell is actually requesting completions, never during normal
 /// execution.
 fn task_candidates() -> Vec<CompletionCandidate> {
@@ -159,7 +211,7 @@ fn completion_dir() -> std::io::Result<PathBuf> {
 
 /// Mirror clap's `--dir` precedence at completion time.
 ///
-/// Precedence (highest first) — same as the resolver at runtime so
+/// Precedence (highest first), same as the resolver at runtime so
 /// the completion list matches the directory the user is about to
 /// dispatch against:
 /// 1. `--dir` parsed from the in-flight argv (the user is typing
@@ -221,6 +273,153 @@ fn cli_dir_from_argv(argv: &[std::ffi::OsString]) -> Option<std::ffi::OsString> 
     found
 }
 
+/// The `--long`/`-s` spellings of every root-level (flattened
+/// [`GlobalOpts`]) flag that consumes a following value, read from the
+/// actual clap definition. Used by [`chain_flag_precedes_first_task`] to
+/// skip flag values while scanning for the first task word.
+fn global_value_flags() -> Vec<String> {
+    use clap::CommandFactory as _;
+    Cli::command()
+        .get_arguments()
+        .filter(|arg| !arg.is_positional() && arg.get_action().takes_values())
+        .flat_map(|arg| {
+            arg.get_long()
+                .map(|long| format!("--{long}"))
+                .into_iter()
+                .chain(arg.get_short().map(|short| format!("-{short}")))
+        })
+        .collect()
+}
+
+/// Where the task positional sits in an argv, so [`forward_args_after_task`]
+/// knows how many leading bare words to walk past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskPosition {
+    /// The `run` alias binary: the first bare word is the task.
+    First,
+    /// `runner run <task>`: the first bare word is the `run`/`r` subcommand
+    /// token and the second is the task. Any other subcommand declines.
+    AfterRunSubcommand,
+}
+
+/// Insert a `--` forwarding delimiter directly after the task positional,
+/// so every later token reaches the task verbatim.
+///
+/// `args` is declared `trailing_var_arg`, but clap only starts collecting
+/// raw values once that positional holds one: a flag sitting *immediately*
+/// after the task is still matched against runner's own options, so
+/// `run tsc -p tsconfig.json --noEmit` bound `-p` to `--parallel` and then
+/// rejected `--noEmit` as a non-task positional. Inserting the delimiter
+/// makes clap enforce the rule the surrounding code already documents,
+/// chain flags precede task names and everything after the task belongs to
+/// the task.
+///
+/// Returns `None` (leave argv alone) when there is nothing to forward, when
+/// the user already wrote a `--`, or when the argv names a different
+/// subcommand.
+pub(crate) fn forward_args_after_task(
+    argv: &[std::ffi::OsString],
+    position: TaskPosition,
+) -> Option<Vec<std::ffi::OsString>> {
+    let value_flags = global_value_flags();
+    let mut want_subcommand = position == TaskPosition::AfterRunSubcommand;
+    let mut index = 1;
+
+    while index < argv.len() {
+        let word = argv[index].to_str()?;
+        if word == "--" {
+            return None;
+        }
+        if value_flags.iter().any(|flag| flag == word) {
+            index += 2;
+            continue;
+        }
+        if word.starts_with('-') && word != "-" {
+            index += 1;
+            continue;
+        }
+        if want_subcommand {
+            if word != "run" && word != "r" {
+                return None;
+            }
+            want_subcommand = false;
+            index += 1;
+            continue;
+        }
+        let after = index + 1;
+        if argv.get(after).is_none_or(|next| next == "--") {
+            return None;
+        }
+        let mut out = argv.to_vec();
+        out.insert(after, std::ffi::OsString::from("--"));
+        return Some(out);
+    }
+    None
+}
+
+/// Candidates for the trailing `args` positional of `run`. In chain mode
+/// (`-s`/`-p` typed before the first task) the trailing words are extra
+/// task names, so complete tasks; otherwise they are arguments forwarded
+/// verbatim to the task, where suggesting task names would be noise,
+/// so complete nothing.
+fn chain_args_candidates() -> Vec<CompletionCandidate> {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if !chain_flag_precedes_first_task(&argv) {
+        return vec![];
+    }
+    task_candidates()
+}
+
+/// Scan the in-flight completion argv for a chain-mode flag (`-s`/`-p`,
+/// long forms, or a short cluster like `-sk`) *before* the first task
+/// word, mirroring dispatch, where `trailing_var_arg` means chain flags
+/// must precede task names and a later `-s`/`-p` is forwarded to the
+/// task instead. Same argv shape as [`cli_dir_from_argv`]: user words
+/// follow the first `--`, and the word after that is the binary name.
+/// Value-carrying global flags are skipped with their values so
+/// `--dir /some/path -s build` still detects the chain flag.
+fn chain_flag_precedes_first_task(argv: &[std::ffi::OsString]) -> bool {
+    // Flags whose value arrives as the *next* word (the `=` form needs no
+    // special casing; it stays one word). Derived from the real clap
+    // definition so a new value-taking global can't silently drift out of
+    // sync with this scanner and get its value mistaken for the task.
+    let value_flags = global_value_flags();
+
+    // Skip past clap_complete's `--` separator, then past the binary
+    // name itself (`runner` or the `run` alias).
+    let start = argv.iter().position(|a| a == "--").map_or(1, |idx| idx + 1);
+    let mut iter = argv.get(start + 1..).unwrap_or(&[]).iter();
+    let mut subcommand_seen = false;
+    while let Some(arg) = iter.next() {
+        let Some(word) = arg.to_str() else {
+            continue;
+        };
+        match word {
+            "-s" | "--sequential" | "-p" | "--parallel" => return true,
+            // The `run` subcommand token (`runner run …`); the alias
+            // binary has no subcommand. Only the first bare word can be
+            // it. A task literally named `run` still terminates the
+            // scan below on any later occurrence.
+            "run" | "r" if !subcommand_seen => subcommand_seen = true,
+            _ if value_flags.iter().any(|flag| flag == word) => {
+                iter.next();
+            }
+            // Short cluster (`-sk`, `-pK`): clap accepts combined
+            // shorts, so a chain flag can hide inside one.
+            _ if word.starts_with('-') && !word.starts_with("--") => {
+                if word.chars().skip(1).any(|c| c == 's' || c == 'p') {
+                    return true;
+                }
+            }
+            _ if word.starts_with('-') => {}
+            // First bare word is the task; anything after it belongs to
+            // the task, not the chain.
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Build [`CompletionCandidate`]s from a task list.
 ///
 /// When a task name appears in more than one source, both the bare name *and*
@@ -280,14 +479,14 @@ fn task_candidates_from(tasks: &[crate::types::Task]) -> Vec<CompletionCandidate
 
     // Pick which source supplies each name's bare candidate by mirroring the
     // runtime selector's default tier (`Turbo > Package > others`, then
-    // `display_order`, then recipes-before-aliases — see
+    // `display_order`, then recipes-before-aliases, see
     // `cmd::run::select::select_task_entry`). Previously the bare label came
     // from whichever source appeared first in detection order, which could
     // name a different source than the one `runner <name>` actually
     // dispatches to. The selector's `[task_runner].prefer` and nearest-config
     // (`source_depth`) tiebreaks need config plus a `ProjectContext` the
     // completion callback doesn't have, so the bare label aligns with the
-    // *default* tier only — still strictly better than detection order, and
+    // *default* tier only, still strictly better than detection order, and
     // the qualified `source:name` forms remain for exact disambiguation.
     let no_overrides = crate::resolver::ResolutionOverrides::default();
     let bare_rank = |task: &crate::types::Task| {
@@ -380,9 +579,242 @@ mod tests {
     use clap::{CommandFactory, Parser};
 
     use super::{
-        ChainFailureFlags, Cli, Command, RunAliasCli, cli_dir_from_argv, resolve_completion_dir,
-        task_candidates_from,
+        ChainFailureFlags, Cli, Command, RunAliasCli, TaskPosition, chain_flag_precedes_first_task,
+        cli_dir_from_argv, forward_args_after_task, resolve_completion_dir, task_candidates_from,
     };
+
+    fn osv(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    /// Apply the delimiter insertion and render the result as plain words.
+    fn forwarded(words: &[&str], position: TaskPosition) -> Option<Vec<String>> {
+        forward_args_after_task(&osv(words), position).map(|argv| {
+            argv.iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_flag_right_after_the_task_is_forwarded_not_reparsed() {
+        // #89: `-p` belongs to tsc, but clap only starts collecting raw
+        // trailing values once `args` holds one, so it bound `--parallel`
+        // and then rejected `--noEmit` as a non-task positional.
+        assert_eq!(
+            forwarded(
+                &["run", "tsc", "-p", "tsconfig.json", "--noEmit"],
+                TaskPosition::First,
+            )
+            .expect("delimiter inserted"),
+            ["run", "tsc", "--", "-p", "tsconfig.json", "--noEmit"],
+        );
+    }
+
+    #[test]
+    fn value_flags_before_the_task_keep_their_values() {
+        assert_eq!(
+            forwarded(
+                &["run", "--dir", "/repo", "--quiet", "build", "-p", "3000"],
+                TaskPosition::First,
+            )
+            .expect("delimiter inserted"),
+            [
+                "run", "--dir", "/repo", "--quiet", "build", "--", "-p", "3000"
+            ],
+        );
+    }
+
+    #[test]
+    fn chain_flags_before_the_task_still_reach_clap() {
+        // `-s` precedes the first task, so it stays a chain flag and the
+        // words after it stay task names.
+        assert_eq!(
+            forwarded(&["run", "-s", "build", "test"], TaskPosition::First)
+                .expect("delimiter inserted"),
+            ["run", "-s", "build", "--", "test"],
+        );
+    }
+
+    #[test]
+    fn nothing_to_forward_leaves_argv_alone() {
+        assert_eq!(forwarded(&["run", "build"], TaskPosition::First), None);
+        assert_eq!(forwarded(&["run"], TaskPosition::First), None);
+        assert_eq!(forwarded(&["run", "--help"], TaskPosition::First), None);
+    }
+
+    #[test]
+    fn an_existing_delimiter_is_never_doubled() {
+        // `run tsc -- -p x` already forwards; inserting again would make the
+        // task see a literal `--`, which is the delimiter-counting trap #89
+        // reported.
+        assert_eq!(
+            forwarded(&["run", "tsc", "--", "-p", "x"], TaskPosition::First),
+            None,
+        );
+        assert_eq!(
+            forwarded(&["run", "--", "tsc", "-p", "x"], TaskPosition::First),
+            None,
+        );
+    }
+
+    #[test]
+    fn the_runner_binary_delimits_after_the_run_subcommand() {
+        assert_eq!(
+            forwarded(
+                &["runner", "run", "tsc", "-p", "x"],
+                TaskPosition::AfterRunSubcommand,
+            )
+            .expect("delimiter inserted"),
+            ["runner", "run", "tsc", "--", "-p", "x"],
+        );
+    }
+
+    #[test]
+    fn other_subcommands_are_left_untouched() {
+        // `install` takes a plain positional list, and its chain flags are
+        // documented to parse after the task names.
+        for argv in [
+            ["runner", "install", "build", "-k"],
+            ["runner", "why", "build", "--json"],
+            ["runner", "list", "--source", "make"],
+        ] {
+            assert_eq!(
+                forwarded(&argv, TaskPosition::AfterRunSubcommand),
+                None,
+                "argv: {argv:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn an_external_task_subcommand_is_left_untouched() {
+        // `runner tsc -p x` reaches clap's external-subcommand catch-all,
+        // which already forwards every following word verbatim.
+        assert_eq!(
+            forwarded(
+                &["runner", "tsc", "-p", "x"],
+                TaskPosition::AfterRunSubcommand
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn global_value_flags_reflect_clap_definition() {
+        // The chain-flag scanner skips these flags' values; the list is
+        // derived from clap metadata precisely so it can't drift. Pin the
+        // known members so a regression in the derivation itself (e.g. a
+        // filter change dropping everything) is caught.
+        let flags = super::global_value_flags();
+        for expected in ["--dir", "--pm", "--runner", "--fallback", "--on-mismatch"] {
+            assert!(
+                flags.iter().any(|f| f == expected),
+                "expected {expected} in derived value flags: {flags:?}",
+            );
+        }
+        assert!(
+            !flags.iter().any(|f| f == "--quiet"),
+            "boolean flags take no value and must not be skipped-with-value: {flags:?}",
+        );
+    }
+
+    #[test]
+    fn version_help_is_a_styled_clap_section() {
+        let mut command = Cli::command().color(clap::ColorChoice::Always);
+        let help = command.render_long_help().ansi().to_string();
+
+        assert!(help.contains("\x1b[1m\x1b[4m\x1b[33mVersion output:\x1b[0m"));
+        for flag in [
+            "-v",
+            "-V",
+            "--version",
+            "--build-options",
+            "--revision",
+            "--json",
+        ] {
+            assert!(
+                help.contains(&format!("\x1b[1m\x1b[36m{flag}\x1b[0m")),
+                "{flag} was not rendered with clap's literal style: {help:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn chain_flag_detected_before_first_task() {
+        // `runner run -s build <TAB>`, chain mode, trailing words are tasks.
+        assert!(chain_flag_precedes_first_task(&osv(&[
+            "completer",
+            "--",
+            "runner",
+            "run",
+            "-s",
+            "build",
+            ""
+        ])));
+        // Long form + value-carrying global flag before it.
+        assert!(chain_flag_precedes_first_task(&osv(&[
+            "completer",
+            "--",
+            "runner",
+            "--dir",
+            "/repo",
+            "run",
+            "--parallel",
+            "build",
+            ""
+        ])));
+        // `run` alias binary, no subcommand token.
+        assert!(chain_flag_precedes_first_task(&osv(&[
+            "completer",
+            "--",
+            "run",
+            "-p",
+            "build",
+            ""
+        ])));
+        // Chain flag hidden in a short cluster.
+        assert!(chain_flag_precedes_first_task(&osv(&[
+            "completer",
+            "--",
+            "run",
+            "-sk",
+            "build",
+            ""
+        ])));
+    }
+
+    #[test]
+    fn chain_flag_after_first_task_is_forwarded_not_chain() {
+        // `run build -p 3000 <TAB>`, `-p` lands after the task, so
+        // trailing_var_arg forwards it to the task; not chain mode.
+        assert!(!chain_flag_precedes_first_task(&osv(&[
+            "completer",
+            "--",
+            "run",
+            "build",
+            "-p",
+            "3000",
+            ""
+        ])));
+        // Plain single-task run.
+        assert!(!chain_flag_precedes_first_task(&osv(&[
+            "completer",
+            "--",
+            "runner",
+            "run",
+            "build",
+            ""
+        ])));
+        // No chain flag at all.
+        assert!(!chain_flag_precedes_first_task(&osv(&[
+            "completer",
+            "--",
+            "runner",
+            "run",
+            ""
+        ])));
+    }
     use crate::types::{Task, TaskSource};
 
     fn task(name: &str, source: TaskSource) -> Task {
@@ -476,7 +908,7 @@ mod tests {
         );
         assert!(
             values.contains(&"make:build".to_string()),
-            "Makefile is a real definition, not a passthrough — keep its qualified form"
+            "Makefile is a real definition, not a passthrough, keep its qualified form"
         );
         assert!(
             values.contains(&"turbo:build".to_string()),
@@ -488,7 +920,7 @@ mod tests {
     fn real_package_json_script_keeps_qualified_form_alongside_turbo() {
         // Regression guard: a real `"build": "vite build"` script that
         // happens to share its name with a `turbo.json` task must NOT be
-        // swallowed — the passthrough flag is set per-script-body during
+        // swallowed. The passthrough flag is set per-script-body during
         // detection, not inferred from name collisions alone.
         let tasks = vec![
             // Same name, but `passthrough_to_turbo: false` because the
@@ -518,7 +950,7 @@ mod tests {
         // `package.json` is detected first, but `runner build` dispatches to
         // turbo (Turbo > Package in the default selector tier). The bare
         // candidate's label must therefore name turbo, not the detection-order
-        // first source — otherwise the completion menu misreports what runs.
+        // first source; otherwise the completion menu misreports what runs.
         let tasks = vec![
             task("build", TaskSource::PackageJson),
             task("build", TaskSource::TurboJson),
@@ -594,7 +1026,7 @@ mod tests {
             candidates
                 .iter()
                 .any(|c| c.get_value().to_string_lossy() == "build"),
-            "without a turbo.json twin, the passthrough is the only source — keep it"
+            "without a turbo.json twin, the passthrough is the only source; keep it"
         );
     }
 
@@ -651,7 +1083,7 @@ mod tests {
     #[test]
     fn resolve_completion_dir_prefers_cli_over_env() {
         // `runner --dir /cli-target <TAB>` with `RUNNER_DIR=/env-target`
-        // set in the environment — completion should reflect the CLI
+        // set in the environment, completion should reflect the CLI
         // flag, matching clap's runtime precedence.
         let dir = resolve_completion_dir(
             Path::new("/tmp/workspace"),
@@ -794,7 +1226,7 @@ mod tests {
 
     #[test]
     fn info_subcommand_still_parses_but_is_hidden() {
-        // Deprecated alias — must keep parsing (with and without --json)
+        // Deprecated alias, must keep parsing (with and without --json)
         // so existing `runner info` invocations don't break …
         Cli::try_parse_from(["runner", "info"]).expect("`runner info` still parses");
         Cli::try_parse_from(["runner", "info", "--json"])
@@ -936,7 +1368,7 @@ mod tests {
     name = "runner",
     about = clap::crate_description!(),
     help_template = "{about-with-newline}{before-help}{usage-heading} {usage}\n\n{all-args}{after-help}",
-    version,
+    disable_version_flag = true,
     styles = HELP_STYLES,
     arg_required_else_help = false,
     add = SubcommandCandidates::new(task_candidates)
@@ -946,14 +1378,63 @@ pub(crate) struct Cli {
     #[command(flatten)]
     pub global: GlobalOpts,
 
+    /// Build and version output selectors.
+    #[command(flatten, next_help_heading = "Version output")]
+    pub version: VersionOpts,
+
     /// Subcommand to execute. Defaults to [`Command::Info`] when absent.
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
+/// Root-level build and version output selectors shared by both binaries.
+///
+/// These are ordinary clap arguments so clap owns their spelling, grouping,
+/// conflicts, requirements, usage, and help rendering. They deliberately are
+/// not global: a selector after a task or subcommand belongs to that command.
+#[derive(Debug, Args)]
+#[group(skip)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independently rendered and validated clap flag"
+)]
+pub(crate) struct VersionOpts {
+    /// Print the concise version.
+    #[arg(short = 'v', group = "version-selector", conflicts_with = "json")]
+    pub short_lower: bool,
+
+    /// Print the concise version.
+    #[arg(short = 'V', group = "version-selector", conflicts_with = "json")]
+    pub short_upper: bool,
+
+    /// Print detailed build information.
+    #[arg(
+        long = "version",
+        group = "version-selector",
+        group = "detailed-version"
+    )]
+    pub detailed: bool,
+
+    /// Print detailed build information (alias for `--version`).
+    #[arg(
+        long = "build-options",
+        group = "version-selector",
+        group = "detailed-version"
+    )]
+    pub build_options: bool,
+
+    /// Print the version, build channel, revision, and dirty state.
+    #[arg(long, group = "version-selector", conflicts_with = "json")]
+    pub revision: bool,
+
+    /// Emit detailed build information as JSON.
+    #[arg(long, requires = "detailed-version")]
+    pub json: bool,
+}
+
 /// Flags shared by both `runner` and `run`. Carried inline via
 /// `#[command(flatten)]` so each binary's `--help` lists them at the
-/// same level as subcommand-specific arguments — clap unrolls them as
+/// same level as subcommand-specific arguments; clap unrolls them as
 /// if they were defined on the parent struct.
 #[derive(Debug, Args)]
 pub(crate) struct GlobalOpts {
@@ -995,6 +1476,23 @@ pub(crate) struct GlobalOpts {
         display_order = help_order::RUNNER,
     )]
     pub runner_override: Option<String>,
+
+    /// Force the JavaScript runtime a task's process tree runs on, an axis
+    /// distinct from `--pm`. Each runtime brings its own script runner
+    /// (`node --run` / `bun --bun run` / `deno task`), file runner and
+    /// package-exec primitive (`npx` / `bun x --bun` / `deno x`), and outranks
+    /// a local file's `#!` line. No package manager is consulted. The resolver
+    /// also consults `$RUNNER_RUNTIME` and `[runtime].js` when this flag is
+    /// omitted.
+    #[arg(
+        long = "runtime",
+        global = true,
+        value_name = "NAME",
+        help = RUNTIME_HELP.as_str(),
+        long_help = RUNTIME_LONG_HELP.as_str(),
+        display_order = help_order::RUNTIME,
+    )]
+    pub runtime_override: Option<String>,
 
     /// What to do when no detection signal matches: `probe` (default,
     /// PATH probe), `npm` (legacy silent fallback), `error` (refuse).
@@ -1064,41 +1562,66 @@ pub(crate) struct GlobalOpts {
     )]
     pub no_warnings: bool,
 
-    /// Suppress the dispatch arrow (`→ <source> <task>`) on stderr. Also
-    /// silences the `--explain` trace at dispatch time. Enabled when
-    /// `$RUNNER_QUIET` is set to a truthy value.
+    /// Quiet level, repeatable pytest-style: `-q`, `-qq`, `-qqq`.
+    ///
+    /// Unlike a runner-only switch, quiet now **crosses the process boundary**
+    /// into the spawned host tool:
+    /// - `-q`: suppress runner's own output (the dispatch arrow
+    ///   `→ <source> <task>`, the `--explain` trace, per-task timing, the chain
+    ///   summary, GitHub Actions `::group::` markers) **and** pass the host's
+    ///   own silence flag (`npm --silent`, `cargo -q`, `make -s`, …). What
+    ///   remains on stdout/stderr is what the task itself wrote, which is what
+    ///   makes `run -q <task>` safe inside a pipeline whose output a parent
+    ///   parses.
+    /// - `-qq`: also mute runner's non-fatal warnings (as `--no-warnings`) and
+    ///   push hosts with graduated loglevels to their quietest.
+    /// - `-qqq`: the saturating floor.
+    ///
+    /// Errors still surface. `RUNNER_QUIET` sets the level too: a number
+    /// (`0..3`) or a truthy word (→ `-q`); a passed `-q` count wins over it
+    /// (CLI > env). The resolved level is inherited by a nested `runner` a task
+    /// spawns. Orthogonal to `--host-stream`.
     #[arg(
         short = 'q',
         long = "quiet",
         global = true,
+        action = clap::ArgAction::Count,
         display_order = help_order::QUIET,
         help = concat!(
-            "Hide dispatch line + ", cyan!("--explain"), " trace ",
-            "[env: ", cyan!("RUNNER_QUIET"), "]"
+            "Quiet level, repeatable: runner + host tool (", cyan!("-q"), "/", cyan!("-qq"), "/",
+            cyan!("-qqq"), ") [env: ", cyan!("RUNNER_QUIET"), "]"
         ),
     )]
-    pub quiet: bool,
+    pub quiet: u8,
 
-    /// Pin the JSON output schema to a specific version. Defaults to the
-    /// latest version the command produces. The chosen version controls
-    /// the `source` field on tasks/decisions in `doctor`/`list`/`why`
-    /// JSON output. v1 uses filename-style labels (`"justfile"`, `"bacon.toml"`),
-    /// v2 uses tool names (`"just"`, `"bacon"`). v3 restructures the
-    /// reports: `why` gains `{task, match}` candidate pairs plus a
-    /// decision block, `doctor` becomes a structured diagnostic
-    /// inventory; `list` rejects v3 until its contract lands. The
-    /// resolver, human output, and qualified-task parsing are unaffected.
+    /// Keep the spawned host tool's **stdout** clean by diverting its own
+    /// diagnostics to stderr, so a pipeline parsing stdout stays uncorrupted.
+    /// Orthogonal to `--quiet`: silence and stream routing compose. Only pnpm
+    /// exposes the primitive (`--use-stderr`); every other host no-ops the
+    /// request silently. `inherit` (default) leaves routing untouched.
+    /// `[env: RUNNER_HOST_STREAM]`.
+    #[arg(
+        long = "host-stream",
+        global = true,
+        value_name = "WHERE",
+        value_parser = ["inherit", "stderr"],
+        display_order = help_order::QUIET,
+        help = concat!(
+            "Divert the host tool's diagnostics (", cyan!("inherit"), "|", cyan!("stderr"),
+            ") [env: ", cyan!("RUNNER_HOST_STREAM"), "]"
+        ),
+    )]
+    pub host_stream: Option<String>,
+
+    /// Pin the `--json` output schema version. Currently always `2`; any other
+    /// value is rejected.
     #[arg(
         long = "schema-version",
         global = true,
-        value_parser = clap::value_parser!(u32).range(1..=3),
+        value_parser = clap::value_parser!(u32).range(2..=2),
         value_name = "N",
         display_order = help_order::SCHEMA_VERSION,
-        help = concat!(
-            "Pin ", cyan!("--json"), " schema (doctor/why ",
-            cyan!("1"), "-", cyan!("3"), ", list ",
-            cyan!("1"), "-", cyan!("2"), "; default latest)"
-        ),
+        help = concat!("Pin ", cyan!("--json"), " schema (currently always ", cyan!("2"), ")"),
     )]
     pub schema_version: Option<u32>,
 }
@@ -1116,9 +1639,13 @@ pub(crate) enum Command {
         #[arg(add = ArgValueCandidates::new(task_candidates))]
         task: Option<String>,
         /// Arguments forwarded to the task, or extra task names in chain mode.
-        // In chain mode, chain-failure flags (`-k`) must precede task names —
+        // In chain mode, chain-failure flags (`-k`) must precede task names;
         // `trailing_var_arg` consumes everything after the first positional.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            add = ArgValueCandidates::new(chain_args_candidates),
+        )]
         args: Vec<String>,
         /// Chain mode flags: `-s` / `-p`.
         #[command(flatten)]
@@ -1171,7 +1698,7 @@ pub(crate) enum Command {
         /// task list still parse as flags, not task names.
         #[arg(add = ArgValueCandidates::new(task_candidates))]
         tasks: Vec<String>,
-        /// Chain mode flags `-s`/`-p` — govern the post-install tasks only.
+        /// Chain mode flags `-s`/`-p`, govern the post-install tasks only.
         #[command(flatten)]
         mode: ChainModeFlags,
         /// Chain failure-policy flags `-k`/`-K`. `-K` (kill siblings) only
@@ -1190,7 +1717,7 @@ pub(crate) enum Command {
         include_framework: bool,
     },
 
-    /// Deprecated alias for `list` — hidden, prints a warning, then
+    /// Deprecated alias for `list`, hidden, prints a warning, then
     /// renders the task list. Bare `runner` still shows the project
     /// dashboard; only the explicit `info` verb is deprecated.
     #[command(hide = true)]
@@ -1225,7 +1752,7 @@ pub(crate) enum Command {
 
     /// Generate shell completions
     Completions {
-        /// Target shell — bare name (`zsh`) or full path (`/usr/bin/zsh`).
+        /// Target shell, bare name (`zsh`) or full path (`/usr/bin/zsh`).
         /// Defaults to `$SHELL`.
         #[arg(value_parser = crate::cmd::parse_shell_arg)]
         shell: Option<Shell>,
@@ -1319,28 +1846,16 @@ pub(crate) enum ConfigAction {
     name = "run",
     about = "Run or exec a task via the detected package manager",
     help_template = "{about-with-newline}{before-help}{usage-heading} {usage}\n\n{all-args}{after-help}",
-    // `-h`/`--help`/`-V`/`--version` are no longer clap args (see the
-    // disable note below), so document them here instead of in the options
-    // list, and flag the forwarding rule that distinguishes this binary
-    // from `runner run`.
     after_help = concat!(
-        "\nUse ", cyan!("-h"), "/", cyan!("--help"), " or ", cyan!("-V"), "/", cyan!("--version"),
-        " before a task for this binary's own help and version.\n",
+        "\nUse a help or version flag before a task for this binary's own output.\n",
+        "Combining a version selector with ", cyan!("-q"), "/", cyan!("--quiet"), " selects concise output.\n",
         "After a task name they are forwarded to the task instead (use ", cyan!("--"), " to force forwarding).",
     ),
     styles = HELP_STYLES,
     arg_required_else_help = false,
-    // clap's built-in `--help`/`--version` short-circuit parsing wherever
-    // they appear, so `run <task> --help` printed *our* help instead of the
-    // task's. We disable them and leave `--help`/`--version` undefined: a
-    // *defined* flag would be consumed by clap even after the task (like
-    // `-k`), but an *undefined* hyphen token after the first positional is
-    // swallowed by `args` (`trailing_var_arg`) and forwarded to the task.
-    // A leading `--help`/`--version` (before any task) instead surfaces as
-    // an `UnknownArgument` error — `task` takes no hyphen values — which
-    // `run_alias_in_dir` recognises as this binary's own help/version
-    // request. `run <task> -- --help` keeps forwarding literally.
-    disable_help_flag = true,
+    // Version output is implemented by [`VersionOpts`], not clap's immediate
+    // built-in version action. Help remains clap-owned. The forwarding
+    // delimiter inserted before parsing protects both after a task.
     disable_version_flag = true,
 )]
 pub(crate) struct RunAliasCli {
@@ -1348,16 +1863,24 @@ pub(crate) struct RunAliasCli {
     #[command(flatten)]
     pub global: GlobalOpts,
 
+    /// Build and version output selectors.
+    #[command(flatten, next_help_heading = "Version output")]
+    pub version: VersionOpts,
+
     /// Task name or command. When omitted, prints project info.
     #[arg(add = ArgValueCandidates::new(task_candidates))]
     pub task: Option<String>,
 
     /// Arguments forwarded to the task, or extra task names in chain mode.
-    // In chain mode, chain-failure flags (`-k`) must precede task names —
+    // In chain mode, chain-failure flags (`-k`) must precede task names;
     // `trailing_var_arg` consumes everything after the first positional.
     // That same rule forwards a *trailing* `--help`/`--version` to the task
     // rather than treating it as this binary's own.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        add = ArgValueCandidates::new(chain_args_candidates),
+    )]
     pub args: Vec<String>,
 
     /// Chain mode flags: `-s` / `-p`.

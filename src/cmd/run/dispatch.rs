@@ -7,23 +7,26 @@
 //! - bun-test special case: `runner test` with no `package.json` script
 //!   forwards to `bun test` directly;
 //! - PM-exec fallback: no task matched, so the token is run through
-//!   `npx`/`bunx`/`pnpm exec`/`deno x`/`uvx` or spawned from `$PATH`
+//!   `npx`/`bun x`/`pnpm exec`/`deno x`/`uvx` or spawned from `$PATH`
 //!   directly when the resolver landed on a PM without an exec primitive.
 
-use std::process::Command;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::process::{Child, Command, ExitStatus};
 
 use anyhow::{Result, bail};
 use colored::Colorize;
 
 use super::qualify::{
-    allowed_runner_sources, detect_reversed_qualifier, parse_qualified_task,
-    runner_constraint_error,
+    TokenLookup, allowed_runner_sources, detect_reversed_qualifier, lookup_token,
+    qualified_miss_error, reversed_qualifier_error, runner_constraint_error,
 };
+use super::runtime;
 use super::select::select_task_entry;
-use crate::resolver::{OverrideOrigin, ResolutionOverrides, ResolveError, Resolver};
+use crate::resolver::{OverrideOrigin, ResolutionOverrides, ResolveError, ResolvedPm, Resolver};
 use crate::tool;
 use crate::tool::deno_exec::DenoTaskPlan;
-use crate::types::{Ecosystem, PackageManager, ProjectContext, Task, TaskSource};
+use crate::types::{Ecosystem, JsRuntime, PackageManager, ProjectContext, Task, TaskSource};
 
 fn print_dispatch_arrow(
     overrides: &ResolutionOverrides,
@@ -31,7 +34,7 @@ fn print_dispatch_arrow(
     task_name: &str,
     args: &[String],
 ) {
-    if overrides.quiet {
+    if overrides.silences_runner() {
         return;
     }
     eprintln!(
@@ -44,15 +47,7 @@ fn print_dispatch_arrow(
 }
 
 fn print_pm_explain(overrides: &ResolutionOverrides, describe: &str) {
-    if !overrides.explain || overrides.quiet {
-        return;
-    }
-    eprintln!(
-        "{} {} resolved: {}",
-        "·".dimmed(),
-        "runner".dimmed(),
-        describe,
-    );
+    crate::cmd::print_explain(overrides, &format!("resolved: {describe}"));
 }
 
 /// Outcome of resolving a task: a spawnable process, or a deno task to
@@ -60,9 +55,153 @@ fn print_pm_explain(overrides: &ResolutionOverrides, describe: &str) {
 #[derive(Debug)]
 pub(super) enum Dispatch {
     /// A configured process to spawn (`.status()` / `.spawn()`).
-    Spawn(Command),
+    Spawn(SpawnDispatch),
     /// A deno task resolved for in-process execution (no `deno` binary).
     DenoSelfExec(DenoSelfExec),
+}
+
+/// A command plus any resolver decision needed to diagnose spawn failure.
+#[derive(Debug)]
+pub(super) struct SpawnDispatch {
+    command: Command,
+    diagnostic: SpawnDiagnostic,
+}
+
+#[derive(Debug)]
+enum SpawnDiagnostic {
+    Passthrough,
+    ResolvedPackageManager(ResolvedPm),
+    ResolvedPythonPackageManager(ResolvedPythonPm),
+}
+
+impl SpawnDispatch {
+    const fn passthrough(command: Command) -> Self {
+        Self {
+            command,
+            diagnostic: SpawnDiagnostic::Passthrough,
+        }
+    }
+
+    const fn package_manager(command: Command, decision: ResolvedPm) -> Self {
+        Self {
+            command,
+            diagnostic: SpawnDiagnostic::ResolvedPackageManager(decision),
+        }
+    }
+
+    const fn python_package_manager(command: Command, decision: ResolvedPythonPm) -> Self {
+        Self {
+            command,
+            diagnostic: SpawnDiagnostic::ResolvedPythonPackageManager(decision),
+        }
+    }
+
+    pub(super) const fn command_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
+
+    pub(super) fn status(&mut self) -> Result<ExitStatus> {
+        self.command
+            .status()
+            .map_err(|error| self.spawn_error(error))
+    }
+
+    pub(super) fn spawn(&mut self) -> Result<Child> {
+        self.command
+            .spawn()
+            .map_err(|error| self.spawn_error(error))
+    }
+
+    fn spawn_error(&self, error: io::Error) -> anyhow::Error {
+        let path = self.effective_env("PATH");
+        let pathext = self.effective_env("PATHEXT");
+        let selected_pm_present = match &self.diagnostic {
+            SpawnDiagnostic::ResolvedPackageManager(decision) => path
+                .as_deref()
+                .and_then(|path| {
+                    crate::resolver::probe_path_for_doctor(
+                        decision.pm.label(),
+                        path,
+                        pathext.as_deref(),
+                    )
+                })
+                .is_some(),
+            SpawnDiagnostic::ResolvedPythonPackageManager(decision) => path
+                .as_deref()
+                .and_then(|path| {
+                    crate::resolver::probe_path_for_doctor(
+                        decision.pm.label(),
+                        path,
+                        pathext.as_deref(),
+                    )
+                })
+                .is_some(),
+            SpawnDiagnostic::Passthrough => false,
+        };
+        self.spawn_error_with_presence(error, selected_pm_present)
+    }
+
+    /// Resolve an environment variable exactly as this command will see it:
+    /// an explicit command override/removal wins, otherwise inherit it.
+    fn effective_env(&self, expected: &str) -> Option<OsString> {
+        match self
+            .command
+            .get_envs()
+            .find(|(key, _)| env_key_matches(key, expected))
+        {
+            Some((_, value)) => value.map(OsStr::to_owned),
+            None => std::env::var_os(expected),
+        }
+    }
+
+    fn spawn_error_with_presence(
+        &self,
+        error: io::Error,
+        selected_pm_present: bool,
+    ) -> anyhow::Error {
+        match (&self.diagnostic, error.kind()) {
+            (SpawnDiagnostic::ResolvedPackageManager(decision), io::ErrorKind::NotFound)
+                if !selected_pm_present =>
+            {
+                anyhow::Error::new(error).context(format!(
+                    "{} was selected, but its executable was not found on PATH",
+                    decision.describe(),
+                ))
+            }
+            (SpawnDiagnostic::ResolvedPackageManager(decision), io::ErrorKind::NotFound) => {
+                anyhow::Error::new(error).context(format!(
+                    "{} was selected, but failed to launch",
+                    decision.describe()
+                ))
+            }
+            (SpawnDiagnostic::ResolvedPythonPackageManager(decision), io::ErrorKind::NotFound)
+                if !selected_pm_present =>
+            {
+                anyhow::Error::new(error).context(format!(
+                    "{} was selected, but its executable was not found on PATH",
+                    decision.describe(),
+                ))
+            }
+            (SpawnDiagnostic::ResolvedPythonPackageManager(decision), io::ErrorKind::NotFound) => {
+                anyhow::Error::new(error).context(format!(
+                    "{} was selected, but failed to launch",
+                    decision.describe(),
+                ))
+            }
+            _ => error.into(),
+        }
+    }
+}
+
+fn env_key_matches(actual: &OsStr, expected: &str) -> bool {
+    #[cfg(windows)]
+    {
+        actual.to_string_lossy().eq_ignore_ascii_case(expected)
+    }
+    #[cfg(not(windows))]
+    {
+        actual == OsStr::new(expected)
+    }
 }
 
 /// A deno task resolved for in-process execution.
@@ -127,14 +266,14 @@ fn decide_deno_self_exec(
     }
 }
 
-/// Resolve `task` to a fully-configured [`Command`] without spawning it.
+/// Resolve `task` to a fully-configured command without spawning it.
 ///
-/// Walks the same cascade for every caller — warning emission, qualified
+/// Walks the same cascade for every caller, warning emission, qualified
 /// vs unqualified lookup, runner constraint check, resolver chain,
-/// bun-test special case, PM-exec fallback, or a normal task entry —
-/// and returns a [`Command`] whose working directory + env have already
-/// been set via [`crate::cmd::configure_command`]. Callers attach stdio +
-/// `.status()` / `.spawn()` according to their needs.
+/// bun-test special case, PM-exec fallback, or a normal task entry,
+/// and returns a [`SpawnDispatch`] whose command working directory + env have
+/// already been set via [`crate::cmd::configure_command`]. Callers attach
+/// stdio and invoke `.status()` / `.spawn()` according to their needs.
 ///
 /// Fallbacks (resolver + bun-test + PM-exec) are scoped to unqualified
 /// lookups so a qualified miss like `runner run justfile:test` bails on
@@ -168,18 +307,20 @@ pub(super) fn resolve_dispatch(
         let mut command = local.command;
         print_dispatch_arrow(overrides, &local.label, task, args);
         crate::cmd::configure_command(&mut command, &ctx.root, overrides);
-        return Ok(Dispatch::Spawn(command));
+        return Ok(Dispatch::Spawn(SpawnDispatch::passthrough(command)));
     }
 
-    let (qualifier, task_name) = parse_qualified_task(task);
-
-    let found: Vec<_> = ctx.tasks.iter().filter(|t| t.name == task_name).collect();
+    let (lookup, found) = lookup_token(ctx, task);
+    let TokenLookup {
+        qualifier,
+        task_name,
+    } = lookup;
 
     // `--runner X` / `[task_runner].prefer` is restrictive: when set, a
     // candidate that isn't under one of the allowed sources is treated
     // as non-existent. A qualifier (`runner.json:task`) is the user
     // narrowing *to* a source explicitly and outranks the runner
-    // constraint — the qualified branch below applies its own match.
+    // constraint; the qualified branch below applies its own match.
     let restricted: Vec<_> = if qualifier.is_some() {
         found.clone()
     } else if let Some(allowed) = allowed_runner_sources(overrides) {
@@ -195,23 +336,19 @@ pub(super) fn resolve_dispatch(
     if restricted.is_empty() {
         // Restrictive override active but no candidate matched: hard
         // error per the resolved design decision (explicit intent
-        // never silently downgrades). Skipped for qualified misses —
+        // never silently downgrades). Skipped for qualified misses,
         // the qualifier (`justfile:foo`) is stronger user intent than
         // `--runner` / `[task_runner].prefer`, so report the qualified
         // miss directly instead of surfacing a runner-constraint error
         // the user can't act on.
-        if qualifier.is_none() {
+        let Some(missed_source) = qualifier else {
             // Fast-fail on the reversed qualifier shape (`task:source`).
             // Without this guard, `lint:cargo` slips through as an
             // unqualified bare name, hits the PM-exec fallback below,
             // and surfaces a cryptic `ENOENT` from the OS spawning a
             // binary literally named `lint:cargo`.
             if let Some((src, task_part)) = detect_reversed_qualifier(task) {
-                let src_label = src.label();
-                bail!(
-                    "unknown qualifier in {task:?}: source {src_label:?} must come first.\nhint: \
-                     did you mean \"{src_label}:{task_part}\"?",
-                );
+                return Err(reversed_qualifier_error(ctx, task, src, task_part));
             }
 
             if let Some(reason) = runner_constraint_error(overrides, &found) {
@@ -219,55 +356,48 @@ pub(super) fn resolve_dispatch(
             }
 
             // Local file without an explicit prefix: a token that names a
-            // runnable file under the project root — a bare name (`main.ts`,
-            // `build.sh`) or a relative path with a separator (`bin/tool`) — runs
+            // runnable file under the project root, a bare name (`main.ts`,
+            // `build.sh`) or a relative path with a separator (`bin/tool`), runs
             // as that file. Sits *after* the runner-constraint hard error (an
             // explicit `--runner` never silently downgrades to a coincidental
             // file) but *before* PM resolution, so a local file still runs when
             // node-PM resolution would hard-error for reasons unrelated to it (a
             // strict devEngines/`packageManager` mismatch, an incompatible
-            // `--pm`) — running `main.ts` via its runtime doesn't need the
+            // `--pm`); running `main.ts` via its runtime doesn't need the
             // package.json PM. Tasks already matched above (`restricted` is empty
-            // here), so this never shadows a same-named task, and `bunx`/`npx`
+            // here), so this never shadows a same-named task, and `bun x`/`npx`
             // never sees a local file.
             if let Some(local) = super::local_file::try_bare_file(ctx, overrides, task_name, args)?
             {
                 let mut command = local.command;
                 print_dispatch_arrow(overrides, &local.label, task_name, args);
                 crate::cmd::configure_command(&mut command, &ctx.root, overrides);
-                return Ok(Dispatch::Spawn(command));
+                return Ok(Dispatch::Spawn(SpawnDispatch::passthrough(command)));
             }
 
-            let resolved_pm = match Resolver::new(ctx, overrides).resolve_node_pm() {
-                Ok(decision) => {
-                    crate::cmd::print_warning_slice(
-                        &decision.warnings,
-                        overrides,
-                        sink.as_deref_mut(),
-                    );
-                    print_pm_explain(overrides, &decision.describe());
-                    Some(decision.pm)
-                }
-                Err(ResolveError::NoSignalsFound { soft: true, .. }) => None,
-                Err(e) => return Err(e.into()),
-            };
-
-            // Bun-test special case: `bun test` built-in.
-            if should_use_bun_test_fallback(ctx, resolved_pm, task_name) {
-                print_dispatch_arrow(overrides, "bun", "test", args);
-                let mut cmd = tool::bun::test_cmd(args);
-                crate::cmd::configure_command(&mut cmd, &ctx.root, overrides);
-                return Ok(Dispatch::Spawn(cmd));
+            // Locally installed dependency: run the binary its manifest
+            // declares. Sits alongside the local-file branch, before PM
+            // resolution, for the same reason, an installed package needs no
+            // package manager to run, and `npx` would treat the already-present
+            // directory as a registry spec (an npm alias resolves to a 404).
+            if let Some(dep) =
+                super::local_dep::try_installed_package(ctx, overrides, task_name, args)?
+            {
+                let mut command = dep.dispatch.command;
+                print_pm_explain(overrides, &dep.describe);
+                print_dispatch_arrow(overrides, &dep.dispatch.label, task_name, args);
+                crate::cmd::configure_command(&mut command, &ctx.root, overrides);
+                return Ok(Dispatch::Spawn(SpawnDispatch::passthrough(command)));
             }
 
-            // PM-exec fallback: dispatch through detected PM's exec primitive.
-            let (label, mut cmd) = build_pm_exec_command(ctx, resolved_pm, task_name, args);
-            print_dispatch_arrow(overrides, label, task_name, args);
-            crate::cmd::configure_command(&mut cmd, &ctx.root, overrides);
-            return Ok(Dispatch::Spawn(cmd));
-        }
+            return dispatch_after_miss(ctx, overrides, task_name, args, sink);
+        };
 
-        bail!("task {task:?} not found. Run `runner list` to see available tasks.");
+        // Qualified miss (colon or FQN syntax): the qualifier is explicit
+        // task-lookup intent, so error here, never fall through to
+        // PM-exec, which would hand the token to bun x/npx as a package
+        // spec and resolve it off the network.
+        return Err(qualified_miss_error(ctx, missed_source, task_name));
     }
 
     let entry = if let Some(source) = qualifier {
@@ -275,10 +405,21 @@ pub(super) fn resolve_dispatch(
             .iter()
             .find(|t| t.source == source)
             .copied()
-            .ok_or_else(|| anyhow::anyhow!("task {task_name:?} not found in {}", source.label()))?
+            .ok_or_else(|| qualified_miss_error(ctx, source, task_name))?
     } else {
         select_task_entry(ctx, overrides, &restricted)
     };
+
+    // The one place a matched task's source is known: report a `--runtime`
+    // the winning source cannot honour, so an explicit runtime is never a
+    // silent no-op on the make/just/turbo/… paths.
+    runtime::report_unhonored(overrides, entry, sink.as_deref_mut());
+
+    // Refuse a task already being dispatched further up this process
+    // lineage. Checked before anything is spawned or run in-process, and
+    // before the arrow, so the diagnostic is the only output a cycle
+    // produces.
+    let task_stack = crate::cmd::push_task_frame(&ctx.root, entry.source, &entry.name)?;
 
     // Deno tasks may run in-process via the embedded task shell (no deno
     // binary) per policy; otherwise fall through to `deno task`.
@@ -289,9 +430,66 @@ pub(super) fn resolve_dispatch(
 
     print_dispatch_arrow(overrides, entry.source.label(), task_name, args);
 
-    let mut cmd = build_run_command(ctx, overrides, entry, args, sink)?;
+    let mut spawn = build_run_command(ctx, overrides, entry, args, sink)?;
+    crate::cmd::configure_command(spawn.command_mut(), &ctx.root, overrides);
+    spawn
+        .command_mut()
+        .env(crate::cmd::TASK_STACK_ENV, task_stack);
+    Ok(Dispatch::Spawn(spawn))
+}
+
+/// The last two rungs of the cascade, reached once the token matched no task,
+/// no local file, and no installed dependency: the bun-test special case, then
+/// the package-exec fallback.
+fn dispatch_after_miss(
+    ctx: &ProjectContext,
+    overrides: &ResolutionOverrides,
+    task_name: &str,
+    args: &[String],
+    mut sink: crate::cmd::WarningSink<'_>,
+) -> Result<Dispatch> {
+    let resolved_pm = match Resolver::new(ctx, overrides).resolve_node_pm() {
+        Ok(decision) => {
+            crate::cmd::print_warning_slice(&decision.warnings, overrides, sink.as_deref_mut());
+            print_pm_explain(overrides, &decision.describe());
+            Some(decision.pm)
+        }
+        Err(ResolveError::NoSignalsFound { soft: true, .. }) => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    // Bun-test special case: `bun test` built-in.
+    if should_use_bun_test_fallback(ctx, overrides, resolved_pm, task_name) {
+        print_dispatch_arrow(overrides, "bun", "test", args);
+        let mut cmd = tool::bun::test_cmd(args);
+        crate::cmd::configure_command(&mut cmd, &ctx.root, overrides);
+        return Ok(Dispatch::Spawn(SpawnDispatch::passthrough(cmd)));
+    }
+
+    // Exec fallback: a forced runtime brings its own package-exec primitive,
+    // otherwise the detected PM's is used.
+    let (label, mut cmd) = match runtime::overridden(overrides) {
+        Some(rt) if runtime::replaces_exec(resolved_pm) => {
+            runtime::exec_cmd(rt, &exec_argv(task_name, args))
+        }
+        Some(rt) => {
+            runtime::report_unapplied_exec(overrides, rt, resolved_pm, sink);
+            build_pm_exec_command(ctx, resolved_pm, task_name, args)
+        }
+        None => build_pm_exec_command(ctx, resolved_pm, task_name, args),
+    };
+    print_dispatch_arrow(overrides, label, task_name, args);
     crate::cmd::configure_command(&mut cmd, &ctx.root, overrides);
-    Ok(Dispatch::Spawn(cmd))
+    Ok(Dispatch::Spawn(SpawnDispatch::passthrough(cmd)))
+}
+
+/// The exec primitive's argument vector: the token followed by the user's
+/// args, as `npx`/`bun x`/`deno x`/`uvx` all take it.
+fn exec_argv(task_name: &str, args: &[String]) -> Vec<String> {
+    let mut v = Vec::with_capacity(args.len() + 1);
+    v.push(task_name.to_string());
+    v.extend(args.iter().cloned());
+    v
 }
 
 /// Build the command for the PM-exec fallback path. Used by both
@@ -303,22 +501,17 @@ fn build_pm_exec_command(
     task_name: &str,
     args: &[String],
 ) -> (&'static str, Command) {
-    let combined = || {
-        let mut v = Vec::with_capacity(args.len() + 1);
-        v.push(task_name.to_string());
-        v.extend(args.iter().cloned());
-        v
-    };
+    let combined = || exec_argv(task_name, args);
     let direct_exec = || {
         let mut c = tool::program::command(task_name);
         c.args(args);
         ("exec", c)
     };
     match resolved_pm {
-        Some(PackageManager::Npm) => ("npm", tool::npm::exec_cmd(&combined())),
-        Some(PackageManager::Yarn) => ("yarn", tool::yarn::exec_cmd(&ctx.root, &combined())),
-        Some(PackageManager::Pnpm) => ("pnpm", tool::pnpm::exec_cmd(&combined())),
-        Some(PackageManager::Bun) => ("bun", tool::bun::exec_cmd(&combined())),
+        Some(PackageManager::Npm) => ("npx", tool::npm::exec_cmd(&combined())),
+        Some(PackageManager::Yarn) => ("yarn exec", tool::yarn::exec_cmd(&ctx.root, &combined())),
+        Some(PackageManager::Pnpm) => ("pnpm exec", tool::pnpm::exec_cmd(&combined())),
+        Some(PackageManager::Bun) => ("bun x", tool::bun::exec_cmd(&combined())),
         Some(PackageManager::Deno) => ("deno x", tool::deno::exec_cmd(&combined())),
         Some(PackageManager::Uv) => ("uvx", tool::uv::exec_cmd(&combined())),
         Some(PackageManager::Go) => {
@@ -367,19 +560,25 @@ impl ResolvedPythonPm {
 /// Bun special-case for `runner test` when the project has no
 /// `package.json` `test` script: forward to `bun test`.
 ///
-/// `resolved_pm` is the verdict from the full resolver chain, so all
-/// signals — `--pm`, `RUNNER_PM`, `runner.toml`, `packageManager`,
-/// `devEngines.packageManager`, lockfile, PATH probe — get a vote.
-/// Fires only when the resolver landed on Bun.
+/// An explicit `--runtime` decides alone: `bun test` is bun's built-in test
+/// runner, so forcing node or deno must not land on it, and forcing bun must,
+/// whatever the lockfile says. Without one, `resolved_pm` is the verdict from
+/// the full resolver chain, so all signals, `--pm`, `RUNNER_PM`,
+/// `runner.toml`, `packageManager`, `devEngines.packageManager`, lockfile,
+/// PATH probe, get a vote.
 pub(super) fn should_use_bun_test_fallback(
     ctx: &ProjectContext,
+    overrides: &ResolutionOverrides,
     resolved_pm: Option<PackageManager>,
     task: &str,
 ) -> bool {
     if task != "test" || has_package_script(ctx, task) {
         return false;
     }
-    resolved_pm.is_some_and(|pm| pm == PackageManager::Bun)
+    runtime::overridden(overrides).map_or_else(
+        || resolved_pm.is_some_and(|pm| pm == PackageManager::Bun),
+        |rt| rt == JsRuntime::Bun,
+    )
 }
 
 fn has_package_script(ctx: &ProjectContext, task: &str) -> bool {
@@ -395,36 +594,65 @@ fn build_run_command(
     entry: &Task,
     args: &[String],
     sink: crate::cmd::WarningSink<'_>,
-) -> Result<Command> {
-    Ok(match entry.source {
-        TaskSource::TurboJson => tool::turbo::run_cmd(&entry.name, args),
+) -> Result<SpawnDispatch> {
+    // Deep-merge the global (CLI/env) quiet level + stream over this task's
+    // `[tasks.<name>].verbosity` config into the flags the host tool gets.
+    let hv = overrides.host_verbosity_for(&entry.name);
+    let command = match entry.source {
+        TaskSource::TurboJson => tool::turbo::run_cmd(&entry.name, args, hv),
         TaskSource::PackageJson => {
+            // An explicit runtime override outranks the resolved PM: which
+            // runtime the script's process tree runs on is a separate question
+            // from who installed the dependencies, and all three runtimes read
+            // `package.json` scripts whatever wrote the lockfile.
+            if let Some(over) = overrides.runtime.as_ref() {
+                print_pm_explain(overrides, &over.describe());
+                if over.runtime == JsRuntime::Node {
+                    if let tool::node::NodeRunSupport::TooOld { version } =
+                        tool::node::node_run_support()
+                    {
+                        bail!(
+                            "--runtime node runs `node --run`, which needs Node 22 or newer, but \
+                             the node on PATH is {version}.\nhint: upgrade Node, use --runtime \
+                             bun / --runtime deno, or drop --runtime to run the script through \
+                             the detected package manager.",
+                        );
+                    }
+                    runtime::warn_skipped_lifecycle(ctx, overrides, &entry.name, sink);
+                }
+                return Ok(SpawnDispatch::passthrough(runtime::script_cmd(
+                    over.runtime,
+                    &entry.name,
+                    args,
+                    hv,
+                )));
+            }
             let decision = Resolver::new(ctx, overrides).resolve_node_pm()?;
             crate::cmd::print_warning_slice(&decision.warnings, overrides, sink);
             print_pm_explain(overrides, &decision.describe());
-            let pm = decision.pm;
-            match pm {
-                PackageManager::Npm => tool::npm::run_cmd(&entry.name, args),
-                PackageManager::Yarn => tool::yarn::run_cmd(&entry.name, args),
-                PackageManager::Pnpm => tool::pnpm::run_cmd(&entry.name, args),
-                PackageManager::Bun => tool::bun::run_cmd(&entry.name, args),
-                PackageManager::Deno => tool::deno::run_cmd(&entry.name, args),
+            let command = match decision.pm {
+                PackageManager::Npm => tool::npm::run_cmd(&entry.name, args, hv),
+                PackageManager::Yarn => tool::yarn::run_cmd(&entry.name, args, hv),
+                PackageManager::Pnpm => tool::pnpm::run_cmd(&entry.name, args, hv),
+                PackageManager::Bun => tool::bun::run_cmd(&entry.name, args, hv),
+                PackageManager::Deno => tool::deno::run_cmd(&entry.name, args, hv),
                 other => bail!("{} cannot run scripts", other.label()),
-            }
+            };
+            return Ok(SpawnDispatch::package_manager(command, decision));
         }
-        TaskSource::Makefile => tool::make::run_cmd(&entry.name, args),
-        TaskSource::Justfile => tool::just::run_cmd(&entry.name, args),
-        TaskSource::Taskfile => tool::go_task::run_cmd(&entry.name, args),
-        TaskSource::DenoJson => tool::deno::run_cmd(&entry.name, args),
-        TaskSource::CargoAliases => tool::cargo_aliases::run_cmd(&entry.name, args),
+        TaskSource::Makefile => tool::make::run_cmd(&entry.name, args, hv),
+        TaskSource::Justfile => tool::just::run_cmd(&entry.name, args, hv),
+        TaskSource::Taskfile => tool::go_task::run_cmd(&entry.name, args, hv),
+        TaskSource::DenoJson => tool::deno::run_cmd(&entry.name, args, hv),
+        TaskSource::CargoAliases => tool::cargo_aliases::run_cmd(&entry.name, args, hv),
         TaskSource::GoPackage => {
             let Some(run_target) = entry.run_target.as_deref() else {
                 bail!("go task {:?} is missing its run target", entry.name);
             };
-            tool::go_pm::run_cmd(run_target, args)
+            tool::go_pm::run_cmd(run_target, args, hv)
         }
-        TaskSource::BaconToml => tool::bacon::run_cmd(&entry.name, args),
-        TaskSource::MiseToml => tool::mise::run_cmd(&entry.name, args),
+        TaskSource::BaconToml => tool::bacon::run_cmd(&entry.name, args, hv),
+        TaskSource::MiseToml => tool::mise::run_cmd(&entry.name, args, hv),
         TaskSource::PyprojectScripts => {
             let Some(decision) = resolve_python_pm(ctx, overrides) else {
                 bail!(
@@ -433,15 +661,16 @@ fn build_run_command(
                 );
             };
             print_pm_explain(overrides, &decision.describe());
-            let pm = decision.pm;
-            match pm {
-                PackageManager::Uv => tool::uv::run_cmd(&entry.name, args),
-                PackageManager::Poetry => tool::poetry::run_cmd(&entry.name, args),
-                PackageManager::Pipenv => tool::pipenv::run_cmd(&entry.name, args),
+            let command = match decision.pm {
+                PackageManager::Uv => tool::uv::run_cmd(&entry.name, args, hv),
+                PackageManager::Poetry => tool::poetry::run_cmd(&entry.name, args, hv),
+                PackageManager::Pipenv => tool::pipenv::run_cmd(&entry.name, args, hv),
                 other => bail!("{} cannot run pyproject scripts", other.label()),
-            }
+            };
+            return Ok(SpawnDispatch::python_package_manager(command, decision));
         }
-    })
+    };
+    Ok(SpawnDispatch::passthrough(command))
 }
 
 /// Pick the Python package manager that dispatches a `[project.scripts]`
@@ -484,8 +713,8 @@ mod tests {
 
     use std::process::Command;
 
-    use super::{Dispatch, build_pm_exec_command, resolve_dispatch};
-    use crate::resolver::ResolutionOverrides;
+    use super::{Dispatch, SpawnDispatch, build_pm_exec_command, resolve_dispatch};
+    use crate::resolver::{ResolutionOverrides, ResolutionStep, ResolvedPm};
     use crate::types::{PackageManager, ProjectContext, Task, TaskRunner, TaskSource};
 
     fn context() -> ProjectContext {
@@ -497,13 +726,14 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         }
     }
 
     fn expect_command(dispatch: Dispatch) -> Command {
         match dispatch {
-            Dispatch::Spawn(command) => command,
+            Dispatch::Spawn(spawn) => spawn.command,
             Dispatch::DenoSelfExec(_) => panic!("expected a spawnable command, got deno self-exec"),
         }
     }
@@ -513,6 +743,221 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn resolved_pm_not_found_includes_selection_provenance() {
+        let spawn = SpawnDispatch::package_manager(
+            Command::new("bun"),
+            ResolvedPm {
+                pm: PackageManager::Bun,
+                via: ResolutionStep::ManifestPackageManager,
+                warnings: Vec::new(),
+            },
+        );
+        let error = spawn
+            .spawn_error_with_presence(std::io::Error::from(std::io::ErrorKind::NotFound), false);
+        let message = format!("{error:#}");
+
+        assert!(message.contains(
+            "bun via package.json \"packageManager\" was selected, but its executable was not \
+             found on PATH",
+        ));
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound),
+        );
+    }
+
+    #[test]
+    fn resolved_pm_present_avoids_false_path_diagnosis() {
+        let spawn = SpawnDispatch::package_manager(
+            Command::new("bun"),
+            ResolvedPm {
+                pm: PackageManager::Bun,
+                via: ResolutionStep::ManifestPackageManager,
+                warnings: Vec::new(),
+            },
+        );
+        let error = spawn
+            .spawn_error_with_presence(std::io::Error::from(std::io::ErrorKind::NotFound), true);
+        let message = format!("{error:#}");
+
+        assert!(message.contains(
+            "bun via package.json \"packageManager\" was selected, but failed to launch",
+        ));
+        assert!(!message.contains("executable was not found on PATH"));
+    }
+
+    #[test]
+    fn resolved_pm_non_not_found_preserves_io_error() {
+        let spawn = SpawnDispatch::package_manager(
+            Command::new("bun"),
+            ResolvedPm {
+                pm: PackageManager::Bun,
+                via: ResolutionStep::ManifestPackageManager,
+                warnings: Vec::new(),
+            },
+        );
+        let error = spawn.spawn_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let message = format!("{error:#}");
+
+        assert!(!message.contains("was selected"));
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+
+    #[test]
+    fn passthrough_not_found_preserves_io_error() {
+        let spawn = SpawnDispatch::passthrough(Command::new("missing"));
+        let error = spawn.spawn_error(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let message = format!("{error:#}");
+
+        assert!(!message.contains("was selected"));
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound),
+        );
+    }
+
+    fn justfile_task(name: &str) -> Task {
+        Task {
+            name: name.to_string(),
+            source: TaskSource::Justfile,
+            run_target: None,
+            description: None,
+            alias_of: None,
+            passthrough_to: None,
+        }
+    }
+
+    #[test]
+    fn resolve_dispatch_reaches_colon_named_task_shadowed_by_source_label() {
+        // ts-x509 bug: `run deno:importsmap` parsed `deno` as a source
+        // qualifier and never found the task literally named
+        // `deno:importsmap`, falling through to PM-exec instead.
+        let mut ctx = context();
+        ctx.tasks.push(justfile_task("deno:importsmap"));
+
+        let command = expect_command(
+            resolve_dispatch(
+                &ctx,
+                &ResolutionOverrides::default(),
+                "deno:importsmap",
+                &[],
+                None,
+                true,
+            )
+            .expect("colon-named task should dispatch"),
+        );
+
+        assert_eq!(command.get_program().to_string_lossy(), "just");
+        assert!(command_args(&command).contains(&"deno:importsmap".to_string()));
+    }
+
+    #[test]
+    fn resolve_dispatch_accepts_doctor_fqn_syntax() {
+        // `doctor --json` / `why --json` print `root:<source>#<name>` as a
+        // task's identity; running that string must dispatch the task.
+        let mut ctx = context();
+        ctx.tasks.push(justfile_task("fmt"));
+
+        for token in ["root:just#fmt", "just#fmt"] {
+            let command = expect_command(
+                resolve_dispatch(
+                    &ctx,
+                    &ResolutionOverrides::default(),
+                    token,
+                    &[],
+                    None,
+                    true,
+                )
+                .unwrap_or_else(|e| panic!("FQN {token} should dispatch: {e:#}")),
+            );
+            assert_eq!(command.get_program().to_string_lossy(), "just");
+            assert!(command_args(&command).contains(&"fmt".to_string()));
+        }
+    }
+
+    #[test]
+    fn resolve_dispatch_accepts_v3_cargo_alias_fqn() {
+        // Schema v3 labels cargo alias tasks `cargo-alias`, so doctor/why
+        // print `root:cargo-alias#<name>`; that exact string must run.
+        let mut ctx = context();
+        ctx.tasks.push(Task {
+            name: "b".to_string(),
+            source: TaskSource::CargoAliases,
+            run_target: None,
+            description: None,
+            alias_of: Some("build".to_string()),
+            passthrough_to: None,
+        });
+
+        let command = expect_command(
+            resolve_dispatch(
+                &ctx,
+                &ResolutionOverrides::default(),
+                "root:cargo-alias#b",
+                &[],
+                None,
+                true,
+            )
+            .expect("v3 cargo-alias FQN should dispatch"),
+        );
+
+        assert_eq!(command.get_program().to_string_lossy(), "cargo");
+    }
+
+    #[test]
+    fn resolve_dispatch_fqn_miss_errors_instead_of_pm_exec() {
+        // Previously `run root:package.json#nope` fell through to
+        // PM-exec and bun x tried to resolve it as a GitHub package spec
+        // off the network. A `#` FQN miss must be a hard error.
+        let err = resolve_dispatch(
+            &context(),
+            &ResolutionOverrides::default(),
+            "root:package.json#nope",
+            &[],
+            None,
+            true,
+        )
+        .expect_err("FQN miss must not reach PM-exec");
+
+        assert!(format!("{err:#}").contains("not found in package.json"));
+    }
+
+    #[test]
+    fn resolve_dispatch_github_spec_still_reaches_pm_exec() {
+        // `user/repo#ref` is a legit bun x/npx package spec; its prefix
+        // is not a source label, so it must keep flowing to PM-exec.
+        let dispatch = resolve_dispatch(
+            &context(),
+            &ResolutionOverrides::default(),
+            "user/repo#ref",
+            &[],
+            None,
+            true,
+        )
+        .expect("package spec should fall through to PM-exec");
+
+        let command = expect_command(dispatch);
+        let token = "user/repo#ref".to_string();
+        assert!(
+            command.get_program().to_string_lossy() == token
+                || command_args(&command).contains(&token),
+            "PM-exec should carry the spec verbatim",
+        );
     }
 
     #[test]

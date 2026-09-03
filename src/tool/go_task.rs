@@ -1,4 +1,4 @@
-//! go-task — a task runner using YAML-based Taskfiles.
+//! go-task, a task runner using YAML-based Taskfiles.
 //!
 //! Supports all [official filename variants](https://taskfile.dev/usage/#supported-file-names),
 //! including `.dist` overrides.
@@ -82,86 +82,71 @@ fn parse_task_list_json(stdout: &[u8]) -> Option<Vec<(String, Option<String>)>> 
     )
 }
 
+/// Fallback used when the `task` binary is absent: parse the Taskfile as
+/// real YAML instead of line-scanning it. The previous hand-rolled
+/// scanner silently dropped legal names its `[alnum]-_` filter didn't
+/// recognize (quoted or namespaced keys like `"build:prod"`) and never
+/// surfaced malformed YAML; a broken Taskfile just yielded zero tasks
+/// with no `TaskListUnreadable` warning. Invalid YAML now errors so
+/// detection can warn.
 fn extract_tasks_from_source(dir: &Path) -> anyhow::Result<Vec<(String, Option<String>)>> {
     let Some(path) = files::find_first(dir, FILENAMES) else {
         return Ok(vec![]);
     };
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let lines: Vec<&str> = content.lines().collect();
-    let mut tasks: Vec<(String, Option<String>)> = Vec::new();
-    let mut in_tasks = false;
-    let mut task_indent: Option<String> = None;
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if line.trim() == "tasks:" {
-            in_tasks = true;
-            task_indent = None;
-            i += 1;
-            continue;
-        }
-        if in_tasks {
-            if !line.starts_with(' ') && !line.starts_with('\t') && !line.trim().is_empty() {
-                break;
+    let docs = yaml_rust2::YamlLoader::load_from_str(&content)
+        .with_context(|| format!("{} is not valid YAML", path.display()))?;
+    let tasks_value = docs
+        .first()
+        .and_then(yaml_rust2::Yaml::as_hash)
+        .and_then(|root| {
+            root.iter()
+                .find_map(|(key, value)| (key.as_str() == Some("tasks")).then_some(value))
+        });
+    let Some(tasks_value) = tasks_value else {
+        // No `tasks:` table, legal for pure-include/vars Taskfiles.
+        return Ok(vec![]);
+    };
+    // Present but not a mapping (`tasks: []`, `tasks: "x"`) is a broken
+    // Taskfile, not an empty one; error so detection warns.
+    let Some(tasks) = tasks_value.as_hash() else {
+        anyhow::bail!(
+            "{} has a `tasks` key, but its value is not a mapping",
+            path.display(),
+        );
+    };
+    Ok(tasks
+        .iter()
+        .filter_map(|(name, body)| {
+            let name = name.as_str()?.trim();
+            if name.is_empty() {
+                return None;
             }
-            let indent: String = line
-                .chars()
-                .take_while(|ch| *ch == ' ' || *ch == '\t')
-                .collect();
-            let stripped = task_indent
-                .as_deref()
-                .and_then(|expected_indent| line.strip_prefix(expected_indent))
-                .or_else(|| (!indent.is_empty()).then_some(&line[indent.len()..]));
-            if let Some(rest) = stripped
-                && !rest.starts_with(' ')
-                && !rest.starts_with('\t')
-                && let Some(colon) = rest.find(':')
-            {
-                if task_indent.is_none() {
-                    task_indent = Some(indent.clone());
-                }
-                let name = rest[..colon].trim();
-                if !name.is_empty()
-                    && !name.starts_with('#')
-                    && name
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-                {
-                    let desc = scan_desc(&lines, i + 1, &indent);
-                    tasks.push((name.to_string(), desc));
-                }
-            }
-        }
-        i += 1;
-    }
-    Ok(tasks)
-}
-
-/// Scan lines after a task definition for a `desc:` field at deeper indentation.
-fn scan_desc(lines: &[&str], start: usize, task_indent: &str) -> Option<String> {
-    for line in &lines[start..] {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !line.starts_with(task_indent) || !line[task_indent.len()..].starts_with([' ', '\t']) {
-            break;
-        }
-        if let Some(rest) = trimmed.strip_prefix("desc:") {
-            let val = rest.trim().trim_matches(|c| c == '\'' || c == '"');
-            return (!val.is_empty()).then(|| val.to_string());
-        }
-        if trimmed.contains(':') && !trimmed.starts_with('#') {
-            break;
-        }
-    }
-    None
+            let desc = body
+                .as_hash()
+                .and_then(|fields| {
+                    fields
+                        .iter()
+                        .find_map(|(key, value)| (key.as_str() == Some("desc")).then_some(value))
+                })
+                .and_then(yaml_rust2::Yaml::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(ToOwned::to_owned);
+            Some((name.to_owned(), desc))
+        })
+        .collect())
 }
 
 /// `task <task> [args...]`
-pub(crate) fn run_cmd(task: &str, args: &[String]) -> Command {
+pub(crate) fn run_cmd(task: &str, args: &[String], verbosity: super::HostVerbosity) -> Command {
     let mut c = super::program::command("task");
+    // go-task's `-s`/`--silent` disables task-name and command echo. It has no
+    // stdout-diversion primitive, so the stream axis no-ops.
+    if verbosity.silences() {
+        c.arg("-s");
+    }
     c.arg(task).args(args);
     c
 }
@@ -170,8 +155,77 @@ pub(crate) fn run_cmd(task: &str, args: &[String]) -> Command {
 mod tests {
     use std::fs;
 
-    use super::{extract_tasks, parse_task_list_json};
+    use super::{extract_tasks, extract_tasks_from_source, parse_task_list_json};
     use crate::tool::test_support::TempDir;
+
+    #[test]
+    fn source_fallback_keeps_quoted_and_namespaced_task_names() {
+        // `"build:prod":` is a legal Taskfile key; the old line scanner's
+        // `[alnum]-_` name filter silently dropped it.
+        let dir = TempDir::new("go-task-quoted-names");
+        fs::write(
+            dir.path().join("Taskfile.yml"),
+            "version: '3'\ntasks:\n  \"build:prod\":\n    desc: Production build\n    cmds:\n      \
+             - go build\n  lint:\n    cmds:\n      - golangci-lint run\n",
+        )
+        .expect("Taskfile should be written");
+
+        let tasks = extract_tasks_from_source(dir.path()).expect("Taskfile should parse");
+
+        assert_eq!(
+            tasks,
+            [
+                (
+                    "build:prod".to_string(),
+                    Some("Production build".to_string())
+                ),
+                ("lint".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn source_fallback_errors_on_invalid_yaml() {
+        // A broken Taskfile must surface as an error (→ TaskListUnreadable
+        // warning), not silently yield zero tasks.
+        let dir = TempDir::new("go-task-broken-yaml");
+        fs::write(
+            dir.path().join("Taskfile.yml"),
+            "tasks:\n  build: [unclosed\n",
+        )
+        .expect("Taskfile should be written");
+
+        let err = extract_tasks_from_source(dir.path()).expect_err("invalid YAML should error");
+        assert!(format!("{err:#}").contains("not valid YAML"));
+    }
+
+    #[test]
+    fn source_fallback_errors_when_tasks_is_not_a_mapping() {
+        // `tasks: []` is YAML-valid but broken as a Taskfile, distinct
+        // from having no `tasks:` key at all; it must error, not yield
+        // zero tasks silently.
+        let dir = TempDir::new("go-task-tasks-not-mapping");
+        fs::write(dir.path().join("Taskfile.yml"), "version: '3'\ntasks: []\n")
+            .expect("Taskfile should be written");
+
+        let err = extract_tasks_from_source(dir.path())
+            .expect_err("non-mapping tasks value should error");
+        assert!(format!("{err:#}").contains("not a mapping"));
+    }
+
+    #[test]
+    fn source_fallback_allows_taskfile_without_tasks_table() {
+        // Pure include/vars Taskfiles have no `tasks:`, zero tasks, no error.
+        let dir = TempDir::new("go-task-includes-only");
+        fs::write(
+            dir.path().join("Taskfile.yml"),
+            "version: '3'\nincludes:\n  sub: ./sub/Taskfile.yml\n",
+        )
+        .expect("Taskfile should be written");
+
+        let tasks = extract_tasks_from_source(dir.path()).expect("include-only Taskfile is fine");
+        assert!(tasks.is_empty());
+    }
 
     #[test]
     fn parse_task_list_json_extracts_names_and_descriptions() {
@@ -226,8 +280,7 @@ mod tests {
         )
         .expect("Taskfile.yml should be written");
 
-        let tasks =
-            super::extract_tasks_from_source(dir.path()).expect("Taskfile tasks should parse");
+        let tasks = extract_tasks_from_source(dir.path()).expect("Taskfile tasks should parse");
 
         assert_eq!(
             tasks,
@@ -252,5 +305,32 @@ mod tests {
         let tasks = extract_tasks(dir.path()).expect("Taskfile tasks should parse");
         let names: Vec<&str> = tasks.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["build", "test"]);
+    }
+}
+
+#[cfg(test)]
+mod verbosity_tests {
+    use super::run_cmd;
+    use crate::tool::{HostVerbosity, QuietLevel};
+
+    fn argv(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn run_cmd_default_adds_no_verbosity_flag() {
+        let v = HostVerbosity::default();
+        assert_eq!(argv(&run_cmd("build", &[], v)), ["build"]);
+    }
+
+    #[test]
+    fn run_cmd_quiet_maps_to_host_flag() {
+        let v = HostVerbosity {
+            level: QuietLevel::Quiet,
+            ..HostVerbosity::default()
+        };
+        assert_eq!(argv(&run_cmd("build", &[], v)), ["-s", "build"]);
     }
 }

@@ -18,6 +18,25 @@ fn runner_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_runner"))
 }
 
+/// The `runner` binary with every `RUNNER_*` variable scrubbed, so grouping
+/// assertions do not depend on how the suite was launched. Running the tests
+/// through `runner` under GitHub Actions inherits `RUNNER_GROUP_ACTIVE=1`
+/// (the "a parent already opened a group" marker), which makes a spawned
+/// runner suppress its own grouping and fall back to the live muxer.
+fn runner_command() -> Command {
+    let mut cmd = Command::new(runner_binary());
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("RUNNER_")
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -61,7 +80,7 @@ fn sequential_chain_runs_in_order() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-s", "build", "test", "lint"])
@@ -93,7 +112,7 @@ fn sequential_chain_emits_per_task_timing_on_stderr() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args([
@@ -137,7 +156,7 @@ fn streaming_parallel_chain_emits_per_task_timing_on_stderr() {
     // both the CI and non-CI paths, so this deterministically exercises the
     // streaming timing emission. fail-mid exits 7; the default FailFast policy
     // lets the already-spawned siblings finish, so all three report timing.
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-parallel-fail"))
         .args(["run", "-p", "ok-one", "fail-mid", "ok-two"])
@@ -162,6 +181,74 @@ fn streaming_parallel_chain_emits_per_task_timing_on_stderr() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn streaming_parallel_chain_returns_despite_stdio_holding_descendant() {
+    // `daemon` backgrounds a 30s sleeper that inherits the piped stdout
+    // and exits immediately. Pipe readers only see EOF once every write
+    // end closes, so an unbounded reader join would block on the sleeper
+    // for the full 30s after both direct children are reaped. The
+    // streaming supervisor must instead drain with the bounded grace and
+    // return promptly. Unix-only: the recipe needs `sh`.
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    let started = Instant::now();
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-p", "ok-one", "daemon"])
+        .output()
+        .expect("runner binary spawns");
+    let elapsed = started.elapsed();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "both tasks exit 0.\nstdout: {stdout}\nstderr: {stderr}",
+    );
+    // Generous CI margin: anything under the sleeper's 30s proves the
+    // supervisor didn't wait for the abandoned reader; a healthy run is
+    // ~0.5s (spawn + 500ms drain grace).
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "streaming `-p` must not block on a descendant holding stdio; took {elapsed:?}",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_parallel_spawn_failure_returns_despite_stdio_holding_descendant() {
+    // Spawn-phase sibling failure variant of the drain guard: `daemon`
+    // spawns and leaves its 30s sleeper holding the pipe, then the second
+    // token fails to spawn (no such binary, PM-exec direct spawn ENOENT).
+    // The error cleanup must drain readers with the bounded grace, not
+    // block on the sleeper.
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    let started = Instant::now();
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-p", "daemon", "definitely-not-a-binary-xyz"])
+        .output()
+        .expect("runner binary spawns");
+    let elapsed = started.elapsed();
+
+    assert!(
+        !output.status.success(),
+        "second token cannot spawn; the chain must fail",
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "spawn-failure cleanup must not block on a descendant holding stdio; took {elapsed:?}",
+    );
+}
+
 #[test]
 fn parallel_install_chain_times_the_install_step() {
     if !just_available() {
@@ -171,10 +258,10 @@ fn parallel_install_chain_times_the_install_step() {
     // Parity guard for install-chain timing: the parallel (`-p`) install path
     // runs install imperatively before fanning the tasks out, so it must wrap
     // that install in the same timing the sequential path's synthetic install
-    // head gets — otherwise `runner install -p ...` would time the tasks but
+    // head gets; otherwise `runner install -p ...` would time the tasks but
     // not the install step, while `-s` times both.
     let project = isolated_install_project();
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(&project)
         .args(["install", "-p", "build"])
@@ -221,7 +308,7 @@ fn grouped_parallel_chain_folds_timing_into_block_footer() {
     // `parallel-grouped`'s runner.toml opts into grouped output outside GitHub
     // Actions, so each task's duration is folded into its block footer on
     // stdout (not a stderr meta-line).
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("parallel-grouped"))
         .args(["run", "-p", "build", "test"])
@@ -255,9 +342,9 @@ fn grouped_parallel_chain_folds_timing_into_group_footer_under_actions() {
     // under GitHub Actions the same grouped fixture wraps each task in a
     // `::group::runner: <task>` block and folds its duration into the block's
     // footer *inside* the group, before `::endgroup::` (see `flush_task_group`'s
-    // `gha_syntax` path in src/chain/exec.rs — the footer is written before the
+    // `gha_syntax` path in src/chain/exec.rs; the footer is written before the
     // GroupGuard's Drop emits `::endgroup::`).
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("parallel-grouped"))
         .args(["run", "-p", "build", "test"])
@@ -322,7 +409,7 @@ fn quiet_suppresses_chain_timing() {
         return;
     }
     // `RUNNER_QUIET` mutes diagnostic meta-output (dispatch arrow, timing).
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-s", "build", "test"])
@@ -342,7 +429,7 @@ fn quiet_suppresses_chain_timing() {
         0,
         "--quiet must suppress timing lines. stderr: {stderr}",
     );
-    // The tasks still ran — quiet hides meta-output, not task output.
+    // The tasks still ran: quiet hides meta-output, not task output.
     assert!(
         stdout.contains("build-ran") && stdout.contains("test-ran"),
         "tasks should still run under --quiet. stdout: {stdout}",
@@ -355,7 +442,7 @@ fn parallel_chain_exit_code_reflects_first_failure() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-parallel-fail"))
         .args(["run", "-p", "ok-one", "fail-mid", "ok-two"])
@@ -386,7 +473,7 @@ fn parallel_chain_exit_code_reflects_first_failure() {
 
 #[test]
 fn chain_rejects_mutually_exclusive_mode_flags() {
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-s", "-p", "build"])
@@ -406,10 +493,10 @@ fn chain_rejects_mutually_exclusive_mode_flags() {
 
 #[test]
 fn chain_rejects_whitespace_positional_in_v1() {
-    // No `just_available()` gate — the parser rejects the whitespace
+    // No `just_available()` gate: the parser rejects the whitespace
     // positional before any task is dispatched, so the test runs
     // regardless of whether `just` is on PATH.
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-s", "build --release"])
@@ -434,7 +521,7 @@ fn install_completion_includes_tasks_and_options() {
         return;
     }
 
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .env("COMPLETE", "zsh")
         .env("_CLAP_COMPLETE_INDEX", "4")
         .args(["--", "runner", "--dir"])
@@ -461,13 +548,60 @@ fn install_completion_includes_tasks_and_options() {
 }
 
 #[test]
+fn chain_mode_completion_offers_tasks_after_first_task() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+
+    // `run -s build <TAB>`, the trailing words are extra task names in
+    // chain mode, so the second position must offer task candidates.
+    let output = runner_command()
+        .env("COMPLETE", "zsh")
+        .env("_CLAP_COMPLETE_INDEX", "6")
+        .args(["--", "runner", "--dir"])
+        .arg(fixture("chain-sequential"))
+        .args(["run", "-s", "build", ""])
+        .output()
+        .expect("runner binary spawns");
+
+    assert!(
+        output.status.success(),
+        "completion should succeed. stderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("just\x1ftest"),
+        "chain-mode completion should offer task candidates. stdout: {stdout}",
+    );
+
+    // Without a chain flag the trailing words are the task's own args, so
+    // task names would be noise there.
+    let output = runner_command()
+        .env("COMPLETE", "zsh")
+        .env("_CLAP_COMPLETE_INDEX", "5")
+        .args(["--", "runner", "--dir"])
+        .arg(fixture("chain-sequential"))
+        .args(["run", "build", ""])
+        .output()
+        .expect("runner binary spawns");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("just\x1ftest"),
+        "non-chain trailing position must not offer task candidates. stdout: {stdout}",
+    );
+}
+
+#[test]
 fn chain_prevalidates_all_tokens_before_running_any_task() {
-    // A chain with a clearly-broken third token (`lint:cargo` — the
+    // A chain with a clearly-broken third token (`lint:cargo`, the
     // reversed qualifier we error on) must NOT run `build` and `test`
     // to completion first. The pre-validation in `run_chain` should
     // bail before any sibling dispatches.
     //
-    // No `just_available()` gate — `precheck_task` works off
+    // No `just_available()` gate: `precheck_task` works off
     // `ctx.tasks` (populated from the justfile by the detector) and
     // never spawns the just binary itself. If `just` is missing the
     // tasks table is empty, which would make this test pass for the
@@ -477,7 +611,7 @@ fn chain_prevalidates_all_tokens_before_running_any_task() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-s", "build", "test", "lint:cargo"])
@@ -514,7 +648,7 @@ fn sequential_chain_wraps_steps_in_github_actions_groups() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-s", "build", "test"])
@@ -543,7 +677,7 @@ fn sequential_chain_wraps_steps_in_github_actions_groups() {
         .unwrap_or_else(|| panic!("build-ran missing. stdout: {stdout}"));
 
     // build's group opens, contains its output, and closes before test's
-    // group opens — flat, non-overlapping groups (GitHub Actions can't
+    // group opens, flat, non-overlapping groups (GitHub Actions can't
     // render nested ones).
     assert!(
         g_build < build_ran && build_ran < end_build && end_build < g_test,
@@ -567,9 +701,9 @@ fn single_task_is_grouped_under_github_actions() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    // A bare single task (no `-s`) still gets one group under GitHub Actions
-    // — grouping covers every task run, not just multi-step chains.
-    let output = Command::new(runner_binary())
+    // A bare single task (no `-s`) still gets one group under GitHub Actions.
+    // Grouping covers every task run, not just multi-step chains.
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "build"])
@@ -601,7 +735,7 @@ fn no_groups_emitted_outside_github_actions() {
     }
     // Scrub GITHUB_ACTIONS so this is deterministic even when the test host
     // itself runs under GitHub Actions (mirrors info_deprecation.rs).
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-s", "build", "test"])
@@ -633,7 +767,7 @@ fn config_opt_out_disables_grouping_under_github_actions() {
     // The `github-no-group` fixture ships a runner.toml with
     // `[github] group_output = false`, so even under GitHub Actions no
     // groups are emitted.
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("github-no-group"))
         .args(["run", "build"])
@@ -658,7 +792,7 @@ fn github_group_output_false_restores_live_parallel_muxer() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("github-no-group"))
         .args(["run", "-p", "build", "test"])
@@ -688,8 +822,8 @@ fn parallel_chain_grouped_under_github_actions() {
         return;
     }
     // Default `[github].group_parallel` buffers each task and emits it as its
-    // own ::group:: block under GitHub Actions — no live `[task]` prefixes.
-    let output = Command::new(runner_binary())
+    // own ::group:: block under GitHub Actions, no live `[task]` prefixes.
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("chain-sequential"))
         .args(["run", "-p", "build", "test"])
@@ -743,7 +877,7 @@ fn parallel_chain_grouped_with_plain_headers_outside_github_actions() {
     }
     // Grouping is not GitHub-specific: outside Actions each block gets a plain
     // `runner: <task>` header and no ::group:: workflow-command bloat.
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("parallel-grouped"))
         .args(["run", "-p", "build", "test"])
@@ -788,7 +922,7 @@ fn parallel_grouped_preserves_child_stderr_stream() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let output = Command::new(runner_binary())
+    let output = runner_command()
         .arg("--dir")
         .arg(fixture("parallel-grouped"))
         .args(["run", "-p", "build", "err"])
@@ -818,7 +952,7 @@ fn parallel_grouped_does_not_wait_forever_on_inherited_stdout() {
         eprintln!("skipping: `just` not found on PATH");
         return;
     }
-    let mut child = Command::new(runner_binary())
+    let mut child = runner_command()
         .arg("--dir")
         .arg(fixture("parallel-grouped"))
         .args(["run", "-p", "hold-open", "build"])
@@ -856,5 +990,240 @@ fn parallel_grouped_does_not_wait_forever_on_inherited_stdout() {
     assert!(
         stdout.contains("foreground-ran"),
         "completed task output should still flush. stdout: {stdout}",
+    );
+}
+
+#[test]
+fn a_failed_chain_closes_with_a_summary_naming_the_failing_task() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    // #87: with `--keep-going` the only signal was one error line buried in
+    // the interleaved logs, and the aggregate exit code explained nothing.
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-s", "-k", "ok-one", "fail-mid", "ok-two"])
+        .output()
+        .expect("runner binary spawns");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "stderr: {stderr}");
+    assert!(
+        stderr.contains("summary: 3 tasks, 2 ok, 1 failed"),
+        "expected a counted roll-up. stderr: {stderr}",
+    );
+    assert!(
+        stderr.contains("exit 7, first failure"),
+        "the aggregate code must say where it came from. stderr: {stderr}",
+    );
+    assert!(
+        stderr.contains("fail-mid") && stderr.contains("(exit 7)"),
+        "the failing task must carry its own exit code. stderr: {stderr}",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kill_on_fail_chain_reports_killed_siblings_as_killed_not_failed() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-p", "-K", "slow", "fail-mid"])
+        .output()
+        .expect("runner binary spawns");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "stderr: {stderr}");
+    assert!(
+        stderr.contains("summary: 2 tasks, 0 ok, 1 failed, 1 killed"),
+        "a runner-killed sibling is not a failure. stderr: {stderr}",
+    );
+    assert!(
+        stderr.contains("slow") && stderr.contains("killed after"),
+        "the killed task must say runner killed it. stderr: {stderr}",
+    );
+    assert!(
+        !stderr.contains("exit 137"),
+        "the SIGKILL runner delivered must not surface as an exit code. stderr: {stderr}",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_grouped_kill_on_fail_chain_reports_killed_siblings_as_killed() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("parallel-grouped"))
+        .args(["run", "-p", "-K", "slow", "fail"])
+        .env_remove("GITHUB_ACTIONS")
+        .output()
+        .expect("runner binary spawns");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "stderr: {stderr}");
+    assert!(
+        stderr.contains("summary: 2 tasks, 0 ok, 1 failed, 1 killed"),
+        "stderr: {stderr}",
+    );
+    assert!(
+        stdout.contains("killed after"),
+        "the killed task's block footer must say runner killed it. stdout: {stdout}",
+    );
+}
+
+#[test]
+fn a_fail_fast_chain_reports_the_tasks_it_never_started() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-s", "ok-one", "fail-mid", "ok-two"])
+        .output()
+        .expect("runner binary spawns");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("1 skipped"),
+        "fail-fast leaves siblings unrun; say so. stderr: {stderr}",
+    );
+    assert!(
+        stderr.contains("ok-two") && stderr.contains("skipped"),
+        "name the task that never started. stderr: {stderr}",
+    );
+}
+
+#[test]
+fn a_single_task_chain_gets_no_summary() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    // The per-task timing line already says everything a one-row roll-up
+    // would; a summary here is pure noise.
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-sequential"))
+        .args(["run", "-s", "build"])
+        .output()
+        .expect("runner binary spawns");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("summary:"), "stderr: {stderr}");
+}
+
+#[test]
+fn quiet_suppresses_the_chain_summary() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-q", "-s", "-k", "ok-one", "fail-mid"])
+        .output()
+        .expect("runner binary spawns");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("summary:"),
+        "the summary is meta-output and follows --quiet. stderr: {stderr}",
+    );
+}
+
+#[test]
+fn github_actions_annotates_each_failed_chain_task() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    // The Annotations panel is where a reader lands before opening the log,
+    // so a failed chain task has to reach it.
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-s", "-k", "ok-one", "fail-mid"])
+        .env("GITHUB_ACTIONS", "true")
+        .output()
+        .expect("runner binary spawns");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("::error") && stdout.contains("fail-mid"),
+        "expected an error annotation naming the task. stdout: {stdout}",
+    );
+    assert!(
+        stdout.contains("exit 7"),
+        "the annotation carries the task's own exit code. stdout: {stdout}",
+    );
+    assert!(
+        !stdout.contains("::error title=runner%3A ok-one"),
+        "a passing task must not be annotated. stdout: {stdout}",
+    );
+}
+
+#[test]
+fn quiet_suppresses_github_actions_annotations() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    // Annotations are workflow commands, so they land on stdout. Under
+    // `--quiet` that stream belongs to the task alone (#86).
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("chain-parallel-fail"))
+        .args(["run", "-q", "-s", "-k", "ok-one", "fail-mid"])
+        .env("GITHUB_ACTIONS", "true")
+        .output()
+        .expect("runner binary spawns");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("::error"),
+        "--quiet must keep annotations off stdout. stdout: {stdout}",
+    );
+}
+
+#[test]
+fn group_output_opt_out_drops_annotations_but_keeps_the_summary() {
+    if !just_available() {
+        eprintln!("skipping: `just` not found on PATH");
+        return;
+    }
+    // `[github].group_output` owns runner's Actions output, so it takes the
+    // annotations with it. The roll-up is plain stderr meta-output and is not
+    // Actions-specific, so it stays.
+    let output = runner_command()
+        .arg("--dir")
+        .arg(fixture("github-no-group"))
+        .args(["run", "-s", "-k", "build", "fail-mid"])
+        .env("GITHUB_ACTIONS", "true")
+        .output()
+        .expect("runner binary spawns");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("::error"),
+        "group_output = false opts out of annotations. stdout: {stdout}",
+    );
+    assert!(
+        stderr.contains("summary: 2 tasks, 1 ok, 1 failed"),
+        "the roll-up does not follow group_output. stderr: {stderr}",
     );
 }

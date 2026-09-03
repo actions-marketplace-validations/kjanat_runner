@@ -1,3 +1,4 @@
+---
 name: npm-release
 run-name: ${{ format('npm publish {0}', case(github.event_name == 'release', github.event.release.tag_name, inputs.tag)) }}
 
@@ -33,23 +34,27 @@ env:
   INPUT_DRY_RUN: ${{ inputs.dry-run || false }}
 
 jobs:
-  publish:
-    name: publish to npm
+  setup:
+    name: verify dist
     runs-on: ubuntu-latest
     if: startsWith(inputs.tag, 'v') || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))
-    permissions: { contents: read, id-token: write, actions: read }
-    environment: { name: npm, url: "${{ steps.publish.outputs.package-url }}" }
-    outputs: { dry-run: "${{ steps.derive.outputs.dry-run }}" }
+    permissions: { contents: read, actions: read }
+    outputs:
+      run-id: ${{ steps.resolve.outputs.run-id }}
+      dist-tag: ${{ steps.derive.outputs.dist-tag }}
+      dry-run: ${{ steps.derive.outputs.dry-run }}
+      platforms: ${{ steps.matrix.outputs.platforms }}
+      facade: ${{ steps.matrix.outputs.facade }}
     steps:
-      # Sparse-checkout from default branch — no tag-supplied code on disk.
+      # Sparse-checkout from default branch, no tag-supplied code on disk.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-          sparse-checkout: ".github/scripts\nnpm/targets.json"
+          sparse-checkout: ".github/scripts\n.github/actions\nnpm/targets.json"
           sparse-checkout-cone-mode: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with: { registry-url: "${{ env.REGISTRY }}" }
 
       - name: resolve build run-id
@@ -73,7 +78,7 @@ jobs:
             echo "error: no run-id resolvable for ${RELEASE_TAG}" >&2
             exit 1
           fi
-          # Numeric guard — blocks GITHUB_OUTPUT injection.
+          # Numeric guard, blocks GITHUB_OUTPUT injection.
           if ! [[ "${run_id}" =~ ^[0-9]+$ ]]; then
             echo "error: run-id '${run_id}' is not a positive integer" >&2
             exit 1
@@ -81,14 +86,87 @@ jobs:
           echo "run-id=${run_id}" >> "${GITHUB_OUTPUT}"
 
       - name: download dist artifact
-        uses: actions/download-artifact@v8
-        with: { name: dist, path: npm/dist/, run-id: "${{ steps.resolve.outputs.run-id }}", github-token: "${{ github.token }}" }
+        uses: ./.github/actions/dist-artifact
+        with: { run-id: "${{ steps.resolve.outputs.run-id }}", token: "${{ github.token }}" }
+
+      # Execute what will be published; build-dist's smoke test runs
+      # before the artifact handoff and can't see what it breaks.
+      - name: smoke-test dist artifact
+        run: bash .github/scripts/npm.sh smoke
 
       - name: derive dist-tag and dry-run
         id: derive
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/build/derive-dist-dry.sh"
+        run: bash .github/scripts/npm.sh derive
+
+      - name: generate publish matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          platforms="$(jq -c '[.targets[] | {pkg: .pkg, experimental: (.experimental // false)}]' npm/targets.json)"
+          facade="$(jq -r '.facade' npm/targets.json)"
+          {
+            echo "platforms=${platforms}"
+            echo "facade=${facade}"
+          } | tee -a "${GITHUB_OUTPUT}"
+
+  publish:
+    name: publish ${{ matrix.pkg }}
+    needs: setup
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write, actions: read }
+    environment: { name: npm, url: "${{ steps.publish.outputs.package-url }}" }
+    strategy: { fail-fast: false, matrix: { include: "${{ fromJSON(needs.setup.outputs.platforms) }}" } }
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: ".github/scripts\n.github/actions\nnpm/targets.json"
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v7
+        with: { registry-url: "${{ env.REGISTRY }}" }
+
+      - name: download dist artifact
+        uses: ./.github/actions/dist-artifact
+        with: { run-id: "${{ needs.setup.outputs.run-id }}", token: "${{ github.token }}" }
 
       - name: publish to npm
         id: publish
-        env: { DIST_TAG: "${{ steps.derive.outputs.dist-tag }}", DRY_RUN: "${{ steps.derive.outputs.dry-run }}" }
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/publish/npm.sh"
+        env:
+          DIST_TAG: ${{ needs.setup.outputs.dist-tag }}
+          DRY_RUN: ${{ needs.setup.outputs.dry-run }}
+          ONLY_PACKAGE: ${{ matrix.pkg }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bash .github/scripts/npm.sh publish
+
+  # Facade last so its optionalDependencies resolve on install.
+  publish-facade:
+    name: publish ${{ needs.setup.outputs.facade }}
+    needs: [setup, publish]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write, actions: read }
+    environment: { name: npm-facade, url: "${{ steps.publish.outputs.package-url }}" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: ".github/scripts\n.github/actions\nnpm/targets.json"
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v7
+        with: { registry-url: "${{ env.REGISTRY }}" }
+
+      - name: download dist artifact
+        uses: ./.github/actions/dist-artifact
+        with: { run-id: "${{ needs.setup.outputs.run-id }}", token: "${{ github.token }}" }
+
+      - name: publish to npm
+        id: publish
+        env:
+          DIST_TAG: ${{ needs.setup.outputs.dist-tag }}
+          DRY_RUN: ${{ needs.setup.outputs.dry-run }}
+          ONLY_PACKAGE: ${{ needs.setup.outputs.facade }}
+        run: bash .github/scripts/npm.sh publish

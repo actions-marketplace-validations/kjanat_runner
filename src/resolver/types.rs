@@ -1,6 +1,6 @@
-//! Resolver data types — the public structs/enums + their trivial impls.
+//! Resolver data types, the public structs/enums + their trivial impls.
 //!
-//! No resolution logic, no parsing — just the shapes the rest of the
+//! No resolution logic, no parsing, just the shapes the rest of the
 //! resolver passes around. `impl Resolver` lives in [`super::resolve`];
 //! `impl ResolutionOverrides` lives in [`super::overrides`].
 
@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use crate::chain::FailurePolicy;
 use crate::config::LoadedConfig;
 use crate::tool::node::OnFail;
+use crate::tool::{HostVerbosity, QuietLevel, Stream};
 use crate::types::{
-    DetectionWarning, Ecosystem, PackageManager, ProjectContext, TaskRunner, TaskSource,
+    DetectionWarning, Ecosystem, JsRuntime, PackageManager, ProjectContext, TaskRunner, TaskSource,
 };
 
 /// Resolves package managers and task sources from a [`ProjectContext`]
@@ -46,6 +47,11 @@ pub(crate) struct ResolutionOverrides {
     /// [`TaskRunner::task_source`]; an empty restriction list bails with
     /// [`super::ResolveError::InvalidOverride`].
     pub runner: Option<RunnerOverride>,
+    /// JS runtime override from `--runtime` / `RUNNER_RUNTIME` /
+    /// `[runtime].js`. Selects which runtime executes a task's process tree
+    /// (`bun --bun run` vs `npm run`) and which runtime runs a local
+    /// `.ts`/`.js` file, an axis `--pm` conflated with "who installs here".
+    pub runtime: Option<RuntimeOverride>,
     /// Ranked preference list from the **deprecated** `[task_runner].prefer`.
     /// Empty when no config is loaded, the section is empty, or `[tasks]`
     /// supersedes it. When non-empty, the source selector restricts candidates
@@ -72,10 +78,25 @@ pub(crate) struct ResolutionOverrides {
     /// `--no-warnings` / `RUNNER_NO_WARNINGS`. Errors still surface;
     /// only non-fatal warnings are silenced.
     pub no_warnings: bool,
-    /// When `true`, suppress the dispatch arrow (`→ <source> <task>`) and
-    /// the dispatch-time `--explain` trace on stderr. Set via `--quiet` /
-    /// `RUNNER_QUIET`.
-    pub quiet: bool,
+    /// Global quiet level from `-q`/`-qq`/`-qqq` (repeat count) and
+    /// `RUNNER_QUIET` (numeric `0..3` or a truthy word → level 1). CLI > env: a
+    /// passed `-q` count wins outright, env applies only when no flag was given.
+    /// Gates runner's own output (the
+    /// dispatch arrow, `--explain` trace, per-task timing, chain summary, GHA
+    /// groups) at [`QuietLevel::Quiet`], and folds in `--no-warnings` at
+    /// [`QuietLevel::VeryQuiet`]. Also the global floor for the spawned host
+    /// tool's own silencing (see [`Self::host_verbosity_for`]).
+    pub quiet_level: QuietLevel,
+    /// Global stdout-clean intent from `--host-stream` / `RUNNER_HOST_STREAM`.
+    /// Orthogonal to [`Self::quiet_level`]: when [`Stream::Stderr`], hosts that
+    /// can (pnpm) divert their diagnostics to stderr so a pipeline parsing
+    /// stdout stays clean. The global floor under per-task config.
+    pub host_stream: Stream,
+    /// Per-task verbosity partials from `[tasks.<name>].verbosity`, keyed by
+    /// task name. Each is deep-merged (defu-like) under the global CLI/env
+    /// level+stream at dispatch time by [`Self::host_verbosity_for`]; a partial
+    /// only overrides the axis it names.
+    pub task_verbosity: BTreeMap<String, TaskVerbosity>,
     /// When `true`, emit a one-line trace describing which chain step
     /// produced the PM decision. Set via `--explain` / `RUNNER_EXPLAIN`.
     pub explain: bool,
@@ -102,7 +123,7 @@ pub(crate) struct ResolutionOverrides {
     pub parallel_grouped: bool,
     /// Allowlist of package managers `runner install` may run, resolved
     /// from `RUNNER_INSTALL_PMS` (env) → `[install].pms` (config). Empty
-    /// means "no install filter" — install fans out to every detected PM.
+    /// means "no install filter": install fans out to every detected PM.
     /// Unlike [`Self::pm`], this never affects script dispatch.
     pub install_pms: Vec<PackageManager>,
     /// Install-time lifecycle-script policy, resolved from
@@ -112,20 +133,85 @@ pub(crate) struct ResolutionOverrides {
     /// boundary; [`ScriptPolicy::Default`] leaves each package manager at its
     /// own built-in default.
     pub script_policy: ScriptPolicy,
+    /// Install-directory collision policy, resolved from
+    /// `RUNNER_INSTALL_ON_COLLISION` (env) → `[install].on_collision` (config).
+    pub on_collision: CollisionPolicy,
     /// `true` when a parent `runner`/`run` already opened a GitHub Actions
     /// log group above this process (signalled via the inherited
-    /// `RUNNER_GROUP_ACTIVE` env marker). GitHub Actions groups don't nest —
-    /// a nested `::endgroup::` closes the parent's group early — so when this
+    /// `RUNNER_GROUP_ACTIVE` env marker). GitHub Actions groups don't nest:
+    /// a nested `::endgroup::` closes the parent's group early, so when this
     /// is set, this runner's own group-opening sites stay silent and output
     /// flows into the parent's group. Internal/runner-set, never a user
     /// override.
     pub parent_group_open: bool,
+    /// `true` when a parent `runner`/`run` already emitted this project's
+    /// detection warnings (signalled via the inherited `RUNNER_WARNED_ROOT`
+    /// env marker, which carries the root it warned about). A script that
+    /// calls `runner` again would otherwise repeat every warning at each
+    /// level. Internal/runner-set, never a user override.
+    pub parent_warned: bool,
+}
+
+/// A per-task verbosity partial from `[tasks.<name>].verbosity`. Each axis is
+/// optional so a config table that names only one knob leaves the other to be
+/// inherited from the global (CLI/env) level/stream during the deep-merge in
+/// [`ResolutionOverrides::host_verbosity_for`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TaskVerbosity {
+    /// Per-task quiet level, if the table set one.
+    pub level: Option<QuietLevel>,
+    /// Per-task stream routing, if the table set one.
+    pub stream: Option<Stream>,
+}
+
+impl ResolutionOverrides {
+    /// `true` when runner's own output (dispatch arrow, `--explain` trace,
+    /// timing, chain summary, GHA groups) should be suppressed. Reached at
+    /// `-q` (level 1) and above.
+    pub(crate) fn silences_runner(&self) -> bool {
+        self.quiet_level >= QuietLevel::Quiet
+    }
+
+    /// `true` when non-fatal warnings should be muted: either `--no-warnings`
+    /// was set explicitly, or the quiet level reached `-qq` (which folds in
+    /// `--no-warnings`).
+    pub(crate) fn silences_warnings(&self) -> bool {
+        self.no_warnings || self.quiet_level >= QuietLevel::VeryQuiet
+    }
+
+    /// Resolve the effective [`HostVerbosity`] for a task, deep-merging the
+    /// global CLI/env level+stream over the task's `[tasks.<name>].verbosity`
+    /// partial (defu-like, per axis). The global side wins where set; the
+    /// per-task config fills each axis the global left at its default.
+    pub(crate) fn host_verbosity_for(&self, task: &str) -> HostVerbosity {
+        let per_task = self.task_verbosity.get(task).copied().unwrap_or_default();
+        let level = if self.quiet_level == QuietLevel::Off {
+            per_task.level.unwrap_or(QuietLevel::Off)
+        } else {
+            self.quiet_level
+        };
+        let stream = if self.host_stream == Stream::Inherit {
+            per_task.stream.unwrap_or(Stream::Inherit)
+        } else {
+            self.host_stream
+        };
+        HostVerbosity { level, stream }
+    }
+
+    /// The JS runtime an explicit override selected, if any. The single read
+    /// of [`Self::runtime`]'s value; everything that dispatches, propagates or
+    /// reports the runtime goes through here.
+    pub(crate) fn js_runtime(&self) -> Option<JsRuntime> {
+        self.runtime.as_ref().map(|over| over.runtime)
+    }
 }
 
 /// What to do when no signal in steps 2–6 matches.
 ///
 /// Set via `--fallback` / `RUNNER_FALLBACK` / `[resolution].fallback`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum FallbackPolicy {
     /// Walk `$PATH` in canonical order and pick the first installed PM.
     /// Errors if nothing matches.
@@ -139,19 +225,38 @@ pub(crate) enum FallbackPolicy {
     Error,
 }
 
+impl FallbackPolicy {
+    /// Every variant, in the order [`Self::label`]'s callers should list
+    /// them. Single source of truth for
+    /// [`super::policies::parse_fallback_label`] and any surface that
+    /// needs to advertise or validate against the same closed set.
+    pub(crate) const ALL: [Self; 3] = [Self::Probe, Self::Npm, Self::Error];
+
+    /// The `--fallback` / `RUNNER_FALLBACK` / `[resolution].fallback` label.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Npm => "npm",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// Install-time lifecycle-script execution policy for `runner install`.
 ///
 /// Lifecycle/build scripts (`postinstall`, native-extension compilation,
 /// …) are the primary supply-chain attack surface during dependency
 /// installs. This knob lets a project deny them across the package managers
 /// that expose a skip mechanism, or force them on across the managers that
-/// can express it — the latter matters because several package managers
+/// can express it. The latter matters because several package managers
 /// (npm, pnpm, …) are moving to scripts-off-by-default in upcoming majors.
 ///
 /// Set via `--no-scripts` (deny) / `--scripts` (force on) on the CLI,
 /// `RUNNER_INSTALL_SCRIPTS` (env), or `[install].scripts` (config), highest
 /// first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum ScriptPolicy {
     /// Leave each package manager at its own built-in default: npm,
     /// yarn-classic, pnpm (<10) and composer run dependency scripts, while
@@ -175,26 +280,100 @@ pub(crate) enum ScriptPolicy {
     Allow,
 }
 
+impl ScriptPolicy {
+    /// The two labels a user can actually type. `Default` is the
+    /// internal "unset" sentinel, never a valid `[install].scripts` /
+    /// `RUNNER_INSTALL_SCRIPTS` value. Single source of truth for
+    /// [`super::overrides::parse_script_policy_label`].
+    pub(crate) const SETTABLE: [Self; 2] = [Self::Deny, Self::Allow];
+
+    /// The user-facing label, or `None` for [`Self::Default`] (never
+    /// user-settable, see [`Self::SETTABLE`]).
+    pub(crate) const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Deny => Some("deny"),
+            Self::Allow => Some("allow"),
+        }
+    }
+}
+
 /// How to react when manifest declaration (step 5) and lockfile (step 6)
 /// disagree about which package manager the project uses.
 ///
 /// Set via `--on-mismatch` / `RUNNER_ON_MISMATCH` /
 /// `[resolution].on_mismatch`. Independent from
-/// `devEngines.packageManager` `onFail` — that policy governs whether
+/// `devEngines.packageManager` `onFail`. That policy governs whether
 /// the *declared* PM can actually run; this one governs whether the
 /// resolver tolerates the declaration disagreeing with the install
 /// state at all.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum MismatchPolicy {
-    /// Emit a `package.json` warning, prefer the declaration (Corepack
-    /// semantics — the lockfile is most likely stale).
+    /// Emit a `package.json` warning; prefer the declaration (Corepack
+    /// semantics, the lockfile is most likely stale).
     #[default]
     Warn,
     /// Stay silent; prefer the declaration.
     Ignore,
-    /// Bail with [`super::ResolveError::MismatchPolicyError`]. Intended for
-    /// CI guardrails where a mismatch should block the run.
+    /// Refuse to run and exit non-zero. Intended for CI guardrails where a
+    /// mismatch should block the run.
     Error,
+}
+
+impl MismatchPolicy {
+    /// Every variant, in the order [`Self::label`]'s callers should list
+    /// them. Single source of truth for
+    /// [`super::policies::parse_mismatch_label`] and any surface that
+    /// needs to advertise or validate against the same closed set.
+    pub(crate) const ALL: [Self; 3] = [Self::Warn, Self::Ignore, Self::Error];
+
+    /// The `--on-mismatch` / `RUNNER_ON_MISMATCH` / `[resolution].on_mismatch`
+    /// label.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Ignore => "ignore",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// How `runner install` reacts when two or more package managers in the
+/// install set write the same directory (a node PM plus a
+/// `nodeModulesDir`-enabled Deno both materializing `node_modules/`).
+///
+/// Set via `[install].on_collision` / `RUNNER_INSTALL_ON_COLLISION`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum CollisionPolicy {
+    /// Install with one writer per directory and shadow the rest, the same
+    /// way a duplicate task name resolves to one source. An explicit
+    /// `[install].pms` naming several writers is consent: they all run,
+    /// serialized over the shared tree.
+    #[default]
+    Resolve,
+    /// Refuse to install and exit non-zero rather than pick. For CI
+    /// guardrails that want an ambiguous tree to block the run.
+    Error,
+}
+
+impl CollisionPolicy {
+    /// Every variant, in the order [`Self::label`]'s callers should list
+    /// them. Single source of truth for
+    /// [`super::policies::parse_collision_label`] and any surface that
+    /// needs to advertise or validate against the same closed set.
+    pub(crate) const ALL: [Self; 2] = [Self::Resolve, Self::Error];
+
+    /// The `[install].on_collision` / `RUNNER_INSTALL_ON_COLLISION` label.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Resolve => "resolve",
+            Self::Error => "error",
+        }
+    }
 }
 
 /// A package-manager override plus the source the user set it from.
@@ -204,6 +383,30 @@ pub(crate) struct PmOverride {
     pub pm: PackageManager,
     /// Where the override came from.
     pub origin: OverrideOrigin,
+}
+
+/// A JS-runtime override plus the source the user set it from.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeOverride {
+    /// The chosen runtime.
+    pub runtime: JsRuntime,
+    /// Where the override came from. Surfaced by `--explain` so the user can
+    /// attribute the runtime decision to its origin.
+    pub origin: OverrideOrigin,
+}
+
+impl RuntimeOverride {
+    /// `--explain` trace body, e.g. `bun via --runtime (CLI override)`.
+    pub(crate) fn describe(&self) -> String {
+        let source = match &self.origin {
+            OverrideOrigin::CliFlag => String::from("--runtime (CLI override)"),
+            OverrideOrigin::EnvVar => String::from("RUNNER_RUNTIME (environment)"),
+            OverrideOrigin::ConfigFile { path } => {
+                format!("runner.toml at {}", path.display())
+            }
+        };
+        format!("{} via {source}", self.runtime.label())
+    }
 }
 
 /// A task-runner override plus the source the user set it from.
@@ -240,6 +443,15 @@ pub(crate) enum OverrideOrigin {
 }
 
 impl OverrideOrigin {
+    /// Whether an override from this source may be re-exported as an
+    /// environment variable to a nested `runner`/`run`. A CLI flag or ambient
+    /// env value is invocation-scoped and carries across; a `runner.toml` value
+    /// is repo-scoped, and an env layer outranks a nested project's own config,
+    /// so re-emitting it would force this repo's setting onto another one.
+    pub(crate) const fn propagates_to_nested(&self) -> bool {
+        matches!(self, Self::CliFlag | Self::EnvVar)
+    }
+
     /// Render the "via …" provenance fragment for a PM override from
     /// this origin: `via --pm (CLI override)`, `via RUNNER_PM
     /// (environment)`, or `via runner.toml at <path>`. Shared by
@@ -263,7 +475,7 @@ pub(crate) struct ResolvedPm {
     /// Surfaced by [`Self::describe`] for `--explain` and the
     /// `doctor` / `why` traces.
     pub via: ResolutionStep,
-    /// Non-fatal warnings emitted while resolving — e.g. a manifest
+    /// Non-fatal warnings emitted while resolving, e.g. a manifest
     /// declaration that disagrees with the detected lockfile.
     pub warnings: Vec<DetectionWarning>,
 }
@@ -274,27 +486,27 @@ pub(crate) struct ResolvedPm {
 /// that adding a step is a compile error to handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResolutionStep {
-    /// Steps 2–4 — user-supplied override won.
+    /// Steps 2–4, user-supplied override won.
     Override(OverrideOrigin),
-    /// Step 5a — `package.json` legacy `packageManager` field.
+    /// Step 5a, `package.json` legacy `packageManager` field.
     ManifestPackageManager,
-    /// Step 5b — `package.json` `devEngines.packageManager` field.
+    /// Step 5b, `package.json` `devEngines.packageManager` field.
     ManifestDevEngines {
         /// Effective `onFail` value for the chosen entry. Rendered into
         /// the `--explain` / `doctor` trace via [`ResolvedPm::describe`].
         on_fail: OnFail,
     },
-    /// Step 6 — package manager inferred from a lockfile (or another
+    /// Step 6, package manager inferred from a lockfile (or another
     /// detector recorded in [`ProjectContext::package_managers`]).
     Lockfile,
-    /// Step 7 — discovered via `$PATH` probe in canonical order.
+    /// Step 7, discovered via `$PATH` probe in canonical order.
     PathProbe {
         /// Absolute path of the executable found on PATH. Rendered by
         /// [`ResolvedPm::describe`] so the user can spot which directory
         /// the resolver fell back to.
         binary: PathBuf,
     },
-    /// Step 8 (legacy) — no signals matched, default to `npm` so that
+    /// Step 8 (legacy), no signals matched; default to `npm` so that
     /// `runner run <script>` still has a chance to dispatch. The Phase 5
     /// default replaces this with a [`Self::PathProbe`]; this variant only
     /// fires with `--fallback npm`.
@@ -304,7 +516,7 @@ pub(crate) enum ResolutionStep {
 /// Sources contributing to a [`ResolutionOverrides`].
 ///
 /// Bundles every CLI/env input the resolver consumes so
-/// `ResolutionOverrides::from_sources` stays extensible — adding a new
+/// `ResolutionOverrides::from_sources` stays extensible, adding a new
 /// override (say `--on-mismatch` / `RUNNER_ON_MISMATCH`) is one field on
 /// this struct, not a positional-argument expansion across every test site.
 ///
@@ -325,14 +537,20 @@ pub(crate) struct OverrideSources<'a> {
     pub pm: SourceValue<'a>,
     /// `--runner` flag value plus `RUNNER_RUNNER` env.
     pub runner: SourceValue<'a>,
+    /// `--runtime` flag value plus `RUNNER_RUNTIME` env. The `[runtime].js`
+    /// config layer is read from `config` rather than carried here.
+    pub runtime: SourceValue<'a>,
     /// `--fallback` flag value plus `RUNNER_FALLBACK` env.
     pub fallback: SourceValue<'a>,
     /// `--on-mismatch` flag value plus `RUNNER_ON_MISMATCH` env.
     pub on_mismatch: SourceValue<'a>,
     /// `--no-warnings` flag presence plus `RUNNER_NO_WARNINGS` env.
     pub no_warnings: ExplainSource<'a>,
-    /// `-q`/`--quiet` flag presence plus `RUNNER_QUIET` env.
-    pub quiet: ExplainSource<'a>,
+    /// `-q`/`--quiet` repeat count plus `RUNNER_QUIET` env (numeric or truthy).
+    pub quiet: QuietSource<'a>,
+    /// `--host-stream` flag value plus `RUNNER_HOST_STREAM` env
+    /// (`inherit`|`stderr`).
+    pub host_stream: SourceValue<'a>,
     /// `--explain` flag presence plus `RUNNER_EXPLAIN` env.
     pub explain: ExplainSource<'a>,
     /// `-k`/`--keep-going` flag presence plus `RUNNER_KEEP_GOING` env.
@@ -343,12 +561,15 @@ pub(crate) struct OverrideSources<'a> {
     /// config side comes from the loaded `runner.toml` `[install].pms`.
     pub install_pms: SourceValue<'a>,
     /// `RUNNER_INSTALL_SCRIPTS` env (`deny`|`allow`). The `cli` side stays
-    /// unused here — the `--no-scripts`/`--scripts` flags are layered on at the
+    /// unused here; the `--no-scripts`/`--scripts` flags are layered on at the
     /// dispatch boundary; the config side comes from `[install].scripts`.
     pub install_scripts: SourceValue<'a>,
+    /// `RUNNER_INSTALL_ON_COLLISION` env (`resolve`|`error`). No CLI flag; the
+    /// config side comes from `[install].on_collision`.
+    pub install_on_collision: SourceValue<'a>,
     /// Internal `RUNNER_GROUP_ACTIVE` nesting marker a parent runner set on
-    /// this process (see `crate::cmd::GROUP_ACTIVE_ENV`). Env-only — no CLI or
-    /// config side — but captured here so `from_sources` stays a pure function
+    /// this process (see `crate::cmd::GROUP_ACTIVE_ENV`). Env-only, no CLI or
+    /// config side, but captured here so `from_sources` stays a pure function
     /// of its inputs and tests can inject it.
     pub group_active: Option<&'a str>,
     /// Loaded `runner.toml` if any.
@@ -366,20 +587,43 @@ pub(crate) struct SourceValue<'a> {
     pub env: Option<&'a str>,
 }
 
+/// CLI-side resolution overrides (`--pm`, `--runner`, `--runtime`,
+/// `--fallback`, `--on-mismatch`) bundled into a single struct, for the same
+/// reason [`DiagnosticFlags`] exists: the constructors take one value per
+/// axis and would otherwise pass clippy's argument threshold.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CliOverrides<'a> {
+    /// `--pm` flag value (env handled inside `from_cli_and_env`).
+    pub pm: Option<&'a str>,
+    /// `--runner` flag value.
+    pub runner: Option<&'a str>,
+    /// `--runtime` flag value.
+    pub runtime: Option<&'a str>,
+    /// `--fallback` flag value.
+    pub fallback: Option<&'a str>,
+    /// `--on-mismatch` flag value.
+    pub on_mismatch: Option<&'a str>,
+}
+
 /// CLI-side diagnostic flags (`--no-warnings`, `--quiet`, `--explain`)
 /// bundled into a single struct so `ResolutionOverrides::from_cli_and_env`
 /// stays under clippy's argument/bool thresholds.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct DiagnosticFlags {
-    /// `--no-warnings` flag presence (CLI side only — env handled inside
+pub(crate) struct DiagnosticFlags<'a> {
+    /// `--no-warnings` flag presence (CLI side only, env handled inside
     /// `from_cli_and_env`).
     pub no_warnings: bool,
-    /// `-q`/`--quiet` flag presence (CLI side only — env handled inside
-    /// `from_cli_and_env`).
-    pub quiet: bool,
-    /// `--explain` flag presence (CLI side only — env handled inside
+    /// `-q`/`--quiet` repeat count (CLI side only, env handled inside
+    /// `from_cli_and_env`). `0` = not passed, `1` = `-q`, `2` = `-qq`, `3`+ =
+    /// `-qqq`.
+    pub quiet: u8,
+    /// `--explain` flag presence (CLI side only, env handled inside
     /// `from_cli_and_env`).
     pub explain: bool,
+    /// `--host-stream` flag value (CLI side only, env handled inside
+    /// `from_cli_and_env`). Bundled here with the other diagnostic flags to
+    /// keep the constructors under clippy's argument threshold.
+    pub host_stream: Option<&'a str>,
 }
 
 /// CLI flag (presence) plus env-var value for a boolean-typed override
@@ -390,6 +634,17 @@ pub(crate) struct ExplainSource<'a> {
     /// `true` when the CLI flag was passed.
     pub cli: bool,
     /// Env-var value, if set.
+    pub env: Option<&'a str>,
+}
+
+/// CLI repeat count (`-q`/`-qq`/`-qqq`) plus env-var value for the quiet
+/// level. CLI > env: a passed count (`cli > 0`) wins outright, else the env
+/// applies (`RUNNER_QUIET` is numeric `0..3` or a truthy word meaning level 1).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct QuietSource<'a> {
+    /// `-q` repeat count from the CLI (`0` when not passed).
+    pub cli: u8,
+    /// `RUNNER_QUIET` env-var value, if set.
     pub env: Option<&'a str>,
 }
 

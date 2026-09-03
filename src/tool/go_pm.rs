@@ -1,4 +1,4 @@
-//! Go modules — the Go dependency system.
+//! Go modules, the Go dependency system.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -152,13 +152,15 @@ pub(crate) fn exec_cmd(args: &[String]) -> Command {
 }
 
 /// `go run <target> <args...>`
-pub(crate) fn run_cmd(target: &str, args: &[String]) -> Command {
+pub(crate) fn run_cmd(target: &str, args: &[String], _verbosity: super::HostVerbosity) -> Command {
+    // `go run` has no quiet flag and no stdout-diversion primitive, so both
+    // verbosity axes no-op here.
     let mut c = super::program::command("go");
     c.arg("run").arg(target).args(args);
     c
 }
 
-/// `go run <file> [args...]` — execute a single-file Go program by path.
+/// `go run <file> [args...]`, execute a single-file Go program by path.
 /// Generalizes the slash-containing-token Go special case in the PM-exec
 /// fallback to the local-file dispatch path.
 pub(crate) fn run_file_cmd(file: &Path, args: &[String]) -> Command {
@@ -330,7 +332,7 @@ mod tests {
     #[test]
     fn run_cmd_uses_go_run_target() {
         let args = [String::from("--port"), String::from("3000")];
-        let built: Vec<_> = run_cmd("./cmd/serve", &args)
+        let built: Vec<_> = run_cmd("./cmd/serve", &args, crate::tool::HostVerbosity::default())
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();

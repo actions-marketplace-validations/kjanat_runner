@@ -1,4 +1,4 @@
-//! just — a handy command runner using `justfile`.
+//! just, a handy command runner using `justfile`.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
@@ -123,8 +123,8 @@ fn extract_tasks_with_just(path: &Path) -> Option<Vec<ExtractedTask>> {
         // tell from `target` alone which recipe an alias resolves to. Gather
         // every candidate (top-level + any submodule recipe sharing the leaf)
         // and hide the alias only when we can prove all candidates are
-        // private. If any candidate is public — or nothing matches (dangling
-        // target) — surface the alias.
+        // private. If any candidate is public, or nothing matches (dangling
+        // target), surface the alias.
         let top_level = dump.recipes.get(&alias.target);
         let module_matches = module_recipes_named(&dump.modules, &alias.target);
         let has_candidate = top_level.is_some() || !module_matches.is_empty();
@@ -326,7 +326,12 @@ fn is_private_attr(trimmed: &str) -> bool {
 }
 
 /// `just <task> [args...]`
-pub(crate) fn run_cmd(task: &str, args: &[String]) -> Command {
+pub(crate) fn run_cmd(task: &str, args: &[String], _verbosity: super::HostVerbosity) -> Command {
+    // Both verbosity axes no-op here. just's own noise (the recipe-line echo)
+    // already goes to stderr, so it never pollutes a stdout pipeline; and its
+    // only quiet switch, `--quiet`, suppresses the recipe's *own* output too
+    // (a full mute), which would violate the contract that quiet must leave the
+    // task's output intact. just has no stdout-diversion primitive either.
     let mut c = super::program::command("just");
     c.arg(task).args(args);
     c
@@ -615,7 +620,7 @@ mod tests {
         // when a `[private]` top-level `bar` exists alongside `foo::bar`, the
         // JSON view can't prove which one the alias points to. The documented
         // trade-off (see the comment on the `ambiguous` branch) is to surface
-        // the alias rather than hide it — hiding would drop a legitimate
+        // the alias rather than hide it; hiding would drop a legitimate
         // public submodule alias whenever any same-leaf private top-level
         // recipe happens to exist. Locking the behavior in so future refactors
         // make this call-out explicit.
@@ -658,7 +663,7 @@ mod tests {
     fn json_alias_hides_private_submodule_target_without_top_level() {
         // `alias s := foo::hush` where `foo::hush` is the only candidate and
         // it is `[private]`. Since there is no same-leaf top-level recipe,
-        // the privacy check is unambiguous — we know exactly which recipe the
+        // the privacy check is unambiguous: we know exactly which recipe the
         // alias points to, and it is private. The alias must be hidden.
         let dir = TempDir::new("just-json-alias-submodule-private");
         let root = dir.path();
@@ -682,5 +687,32 @@ mod tests {
             ["b", "build"],
             "alias `s` must be hidden when its only candidate submodule recipe is private"
         );
+    }
+}
+
+#[cfg(test)]
+mod verbosity_tests {
+    use super::run_cmd;
+    use crate::tool::{HostVerbosity, QuietLevel};
+
+    fn argv(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn run_cmd_default_adds_no_verbosity_flag() {
+        let v = HostVerbosity::default();
+        assert_eq!(argv(&run_cmd("build", &[], v)), ["build"]);
+    }
+
+    #[test]
+    fn run_cmd_quiet_is_intentional_noop() {
+        let v = HostVerbosity {
+            level: QuietLevel::Quiet,
+            ..HostVerbosity::default()
+        };
+        assert_eq!(argv(&run_cmd("build", &[], v)), ["build"]);
     }
 }

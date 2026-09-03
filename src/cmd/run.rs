@@ -1,22 +1,26 @@
-//! `runner run <target>` — resolve a task name to the right tool and execute
+//! `runner run <target>`, resolve a task name to the right tool and execute
 //! it. When no task matches, fall back to executing the target as an
 //! arbitrary command through the detected package manager (formerly `runner
 //! exec`).
 //!
 //! # Module layout
 //!
-//! - [`qualify`] — `source:task` parsing, reversed-qualifier detection,
+//! - [`qualify`], `source:task` parsing, reversed-qualifier detection,
 //!   and the side-effect-free [`qualify::precheck_task`] used by chain
 //!   mode to bail before any sibling task runs.
-//! - [`select`] — picking the best [`crate::types::Task`] candidate when
+//! - [`select`], picking the best [`crate::types::Task`] candidate when
 //!   a name matches multiple sources. The ranking key (priority, depth,
 //!   display order, alias-ness) is split into individual `pub(crate)`
 //!   helpers so [`crate::cmd::why`] can render the same key the dispatcher
 //!   used.
-//! - [`dispatch`] — turning a task token into a fully-configured
+//! - [`dispatch`], turning a task token into a fully-configured
 //!   [`std::process::Command`]: warning emission, the resolver chain,
 //!   bun-test special case, PM-exec fallback, and per-source `run_cmd`
 //!   selection.
+//! - [`runtime`], the `--runtime` axis: the per-runtime script / file / exec
+//!   builders, which task sources can honour a runtime, and the warnings for
+//!   the ones that cannot. Every other module in `cmd::run` reads the
+//!   override through here.
 //!
 //! This file owns only the public entry points ([`run`] for inherited
 //! stdio, [`dispatch_task_piped`] for the parallel chain executor) and
@@ -25,14 +29,23 @@
 use anyhow::Result;
 
 mod dispatch;
+mod local_dep;
 mod local_file;
 mod qualify;
+mod runtime;
 mod select;
 
-pub(crate) use qualify::{allowed_runner_sources, precheck_task, runner_constraint_error};
+pub(crate) use qualify::{
+    TokenLookup, allowed_runner_sources, lookup_token, precheck_task, runner_constraint_error,
+};
 pub(crate) use select::{select_task_entry, source_depth, source_priority};
 
 pub(crate) use dispatch::{ResolvedPythonPm, resolve_python_pm};
+
+pub(crate) use runtime::{
+    honors as runtime_honors, lifecycle_scripts as runtime_lifecycle_scripts,
+    script_preview as runtime_script_preview,
+};
 
 use crate::resolver::ResolutionOverrides;
 use crate::types::ProjectContext;
@@ -40,7 +53,7 @@ use crate::types::ProjectContext;
 /// Resolve `task` and run it with inherited stdio, returning the exit
 /// code. Bun special case: when `task == "test"` and no package-manifest
 /// `test` script exists, falls back to `bun test`. PM-exec fallback for
-/// unqualified misses runs the target through `npx`/`bunx`/`pnpm exec`/
+/// unqualified misses runs the target through `npx`/`bun x`/`pnpm exec`/
 /// `deno x`/`uvx`, plus `go run` for Go module/path-shaped targets;
 /// otherwise spawns the binary directly from `PATH`.
 pub(crate) fn run(
@@ -57,7 +70,7 @@ pub(crate) fn run(
     // never leaves an empty group; the guard closes the group on drop.
     let _group = super::task_group(overrides, task);
     match dispatch {
-        dispatch::Dispatch::Spawn(mut cmd) => Ok(super::exit_code(cmd.status()?)),
+        dispatch::Dispatch::Spawn(mut spawn) => Ok(super::exit_code(spawn.status()?)),
         dispatch::Dispatch::DenoSelfExec(self_exec) => self_exec.run(),
     }
 }
@@ -79,11 +92,13 @@ pub(crate) fn dispatch_task_piped(
     // Chain mode disables deno self-exec (in-process execution can't be
     // piped/spawned as a child), so resolution always yields a Command.
     match dispatch::resolve_dispatch(ctx, overrides, task, args, sink, false)? {
-        dispatch::Dispatch::Spawn(mut cmd) => {
-            cmd.stdin(Stdio::null())
+        dispatch::Dispatch::Spawn(mut spawn) => {
+            spawn
+                .command_mut()
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            Ok(cmd.spawn()?)
+            spawn.spawn()
         }
         dispatch::Dispatch::DenoSelfExec(_) => {
             anyhow::bail!("internal: deno self-exec is not available in chain mode")
@@ -160,7 +175,7 @@ mod tests {
 
     #[test]
     fn detect_reversed_qualifier_catches_task_colon_source() {
-        // `lint:cargo` has the qualifier inverted — caller should bail
+        // `lint:cargo` has the qualifier inverted; caller should bail
         // with `did you mean "cargo:lint"?` instead of falling through
         // to PM-exec and spawning a binary named `lint:cargo`.
         let got = detect_reversed_qualifier("lint:cargo");
@@ -169,7 +184,7 @@ mod tests {
 
     #[test]
     fn detect_reversed_qualifier_returns_none_for_correct_syntax() {
-        // Correct ordering — the prefix branch (`parse_qualified_task`)
+        // Correct ordering, the prefix branch (`parse_qualified_task`)
         // handles this; the reversed-detector must not fire.
         assert!(detect_reversed_qualifier("cargo:lint").is_none());
         // Plain name, no colon.
@@ -206,7 +221,7 @@ mod tests {
     #[test]
     fn reversed_qualifier_fast_fail_does_not_block_real_tasks() {
         // The fast-fail in `resolve_dispatch` is gated by
-        // `restricted.is_empty()` — a real task whose name happens to
+        // `restricted.is_empty()`; a real task whose name happens to
         // match the `task:source` shape must still dispatch.
         //
         // We mirror the dispatch lookup directly: `parse_qualified_task`
@@ -229,6 +244,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -253,6 +269,7 @@ mod tests {
         // The resolver would return Bun via Lockfile for ctx=[Bun].
         assert!(should_use_bun_test_fallback(
             &ctx,
+            &ResolutionOverrides::default(),
             Some(PackageManager::Bun),
             "test"
         ));
@@ -274,6 +291,7 @@ mod tests {
 
         assert!(!should_use_bun_test_fallback(
             &ctx,
+            &ResolutionOverrides::default(),
             Some(PackageManager::Bun),
             "test"
         ));
@@ -285,6 +303,7 @@ mod tests {
 
         assert!(!should_use_bun_test_fallback(
             &ctx,
+            &ResolutionOverrides::default(),
             Some(PackageManager::Npm),
             "test"
         ));
@@ -296,6 +315,7 @@ mod tests {
 
         assert!(!should_use_bun_test_fallback(
             &ctx,
+            &ResolutionOverrides::default(),
             Some(PackageManager::Bun),
             "build"
         ));
@@ -309,6 +329,7 @@ mod tests {
 
         assert!(!should_use_bun_test_fallback(
             &ctx,
+            &ResolutionOverrides::default(),
             Some(PackageManager::Npm),
             "test"
         ));
@@ -321,7 +342,12 @@ mod tests {
         // collapsed the error to None.
         let ctx = context(vec![PackageManager::Bun], vec![]);
 
-        assert!(!should_use_bun_test_fallback(&ctx, None, "test"));
+        assert!(!should_use_bun_test_fallback(
+            &ctx,
+            &ResolutionOverrides::default(),
+            None,
+            "test"
+        ));
     }
 
     #[test]
@@ -332,6 +358,7 @@ mod tests {
 
         assert!(should_use_bun_test_fallback(
             &ctx,
+            &ResolutionOverrides::default(),
             Some(PackageManager::Bun),
             "test"
         ));
@@ -356,6 +383,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -370,7 +398,7 @@ mod tests {
         // never matches it, so without the subdir-fallback the depth
         // would collapse to `usize::MAX` and any root-level source
         // (`bacon.toml`, `Makefile`, …) would win every tiebreak by
-        // default — robbing `display_order` of the tie-break it was
+        // default, robbing `display_order` of the tie-break it was
         // designed to perform.
         let dir = TempDir::new("source-depth-subdirectory");
         let cargo_dir = dir.path().join(".cargo");
@@ -389,6 +417,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -447,6 +476,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -499,6 +529,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         };
 
@@ -518,6 +549,7 @@ mod tests {
             node_version: None,
             current_node: None,
             is_monorepo: false,
+            install_dirs: Vec::new(),
             warnings: Vec::new(),
         }
     }

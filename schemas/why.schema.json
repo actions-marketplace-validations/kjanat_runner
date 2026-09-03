@@ -1,5 +1,5 @@
 {
-  "$id": "https://kjanat.github.io/runner/schemas/why.v3.schema.json",
+  "$id": "https://kjanat.github.io/runner/schemas/why.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
     "PmResolution": {
@@ -71,7 +71,7 @@
         "pyproject.toml"
       ]
     },
-    "WhyCandidateV3": {
+    "WhyCandidate": {
       "description": "One candidate: the task's identity plus how it matched the query.",
       "type": "object",
       "required": [
@@ -80,15 +80,15 @@
       ],
       "properties": {
         "match": {
-          "$ref": "#/$defs/WhyMatchV3"
+          "$ref": "#/$defs/WhyMatch"
         },
         "task": {
-          "$ref": "#/$defs/WhyTaskV3"
+          "$ref": "#/$defs/WhyTask"
         }
       },
       "additionalProperties": false
     },
-    "WhyDecisionV3": {
+    "WhyDecision": {
       "type": "object",
       "required": [
         "reason",
@@ -105,7 +105,7 @@
       },
       "additionalProperties": false
     },
-    "WhyMatchV3": {
+    "WhyMatch": {
       "type": "object",
       "required": [
         "depth",
@@ -156,7 +156,46 @@
       },
       "additionalProperties": false
     },
-    "WhyTaskV3": {
+    "WhyRuntime": {
+      "description": "The forced JS runtime and whether it reaches the selected task, so a\nconsumer can reconcile `selected.task.resolved` against the PM block.",
+      "type": "object",
+      "required": [
+        "applied",
+        "runtime",
+        "via"
+      ],
+      "properties": {
+        "applied": {
+          "description": "Whether the selected task dispatches on this runtime. Null when no task was selected.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "note": {
+          "description": "Why the runtime did not apply, or the lifecycle scripts `node --run` will skip.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "runtime": {
+          "description": "Forced JS runtime label (`node`, `bun`, or `deno`).",
+          "type": "string",
+          "enum": [
+            "node",
+            "bun",
+            "deno"
+          ]
+        },
+        "via": {
+          "description": "Where the runtime override came from (CLI, env, or config).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "WhyTask": {
       "type": "object",
       "required": [
         "aliases",
@@ -256,8 +295,8 @@
       }
     }
   },
-  "title": "runner why <task> --json --schema-version 3",
-  "description": "JSON schema for `runner why <task> --json --schema-version 3`.",
+  "title": "runner why <task> --json",
+  "description": "JSON schema for `runner why <task> --json`: candidate `{task, match}` pairs plus the selection decision.",
   "type": "object",
   "required": [
     "candidates",
@@ -277,11 +316,11 @@
     "candidates": {
       "type": "array",
       "items": {
-        "$ref": "#/$defs/WhyCandidateV3"
+        "$ref": "#/$defs/WhyCandidate"
       }
     },
     "decision": {
-      "$ref": "#/$defs/WhyDecisionV3"
+      "$ref": "#/$defs/WhyDecision"
     },
     "kind": {
       "description": "Payload discriminator; always \"runner.why\".",
@@ -305,17 +344,27 @@
       "description": "Project root the query ran against.",
       "type": "string"
     },
+    "runtime": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WhyRuntime"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "schema_version": {
       "description": "Schema contract version for this JSON payload.",
       "type": "integer",
-      "const": 3,
+      "const": 2,
       "minimum": 0,
       "format": "uint32"
     },
     "selected": {
       "anyOf": [
         {
-          "$ref": "#/$defs/WhyCandidateV3"
+          "$ref": "#/$defs/WhyCandidate"
         },
         {
           "type": "null"

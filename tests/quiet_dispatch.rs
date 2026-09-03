@@ -9,7 +9,7 @@
 //!   ubiquitous on dev/CI machines);
 //! - the explain test uses a `package.json` script pinned to npm via an empty
 //!   lockfile (npm ships with Node on every runner), because `--explain` only
-//!   traces package-manager resolution — a `make` task never emits it.
+//!   traces package-manager resolution; a `make` task never emits it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -155,6 +155,39 @@ fn dispatch_arrow_prints_without_quiet() {
 }
 
 #[test]
+fn quiet_keeps_github_actions_group_markers_off_stdout() {
+    if !tool_available("make") {
+        eprintln!("skipping: `make` not found on PATH");
+        return;
+    }
+    // Positive control: under Actions the group markers are the whole point,
+    // so they must be there without `--quiet`.
+    let shown_proj = make_project("gha-on");
+    let shown = run_in(shown_proj.path(), &[("GITHUB_ACTIONS", "true")], &["greet"]);
+    let shown_out = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        shown_out.contains("::group::runner: greet") && shown_out.contains("::endgroup::"),
+        "expected a group to suppress. stdout: {shown_out}",
+    );
+
+    // #86: a parent parsing this stdout (`npm pack --json` piped into a
+    // script) got `::group::` in front of the JSON and failed to parse it.
+    let proj = make_project("gha-quiet");
+    let output = run_in(proj.path(), &[("GITHUB_ACTIONS", "true")], &["-q", "greet"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "run -q greet should succeed. status: {:?}, stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        !stdout.contains("::group::") && !stdout.contains("::endgroup::"),
+        "--quiet must leave stdout to the task. stdout: {stdout}",
+    );
+}
+
+#[test]
 fn quiet_suppresses_explain_trace() {
     if !tool_available("npm") {
         eprintln!("skipping: `npm` not found on PATH");
@@ -186,5 +219,106 @@ fn quiet_suppresses_explain_trace() {
     assert!(
         !hidden_err.contains('→') && !hidden_err.contains("resolved:"),
         "--quiet must suppress the arrow and the explain trace. stderr: {hidden_err}",
+    );
+}
+
+/// #93: `--quiet` now crosses into the host tool. npm 11 prints its lifecycle
+/// banner (`> greet` / `> <cmd>`) on stdout. npm 12's `@npmcli/run-script` 11
+/// emits the same information as `npm notice run` logs on stderr. `-q` must
+/// suppress either form so only the task's own output remains.
+#[test]
+fn quiet_silences_npm_host_banner_across_streams() {
+    if !tool_available("npm") {
+        eprintln!("skipping: `npm` not found on PATH");
+        return;
+    }
+    let proj = TempProject::new("npm-host-banner")
+        .file(
+            "package.json",
+            "{ \"scripts\": { \"greet\": \"echo SENTINEL-OUT\" } }\n",
+        )
+        .file("package-lock.json", "{}\n");
+
+    // Positive control: npm 11 writes the banner to stdout; npm 12 writes it
+    // as notice logs to stderr.
+    let loud = run_in(
+        proj.path(),
+        &[("NPM_CONFIG_LOGLEVEL", "notice")],
+        &["greet"],
+    );
+    let loud_out = String::from_utf8_lossy(&loud.stdout);
+    let loud_err = String::from_utf8_lossy(&loud.stderr);
+    assert!(
+        loud.status.success(),
+        "run greet should succeed. stderr: {}",
+        String::from_utf8_lossy(&loud.stderr),
+    );
+    assert!(
+        loud_out.lines().any(|line| line == "SENTINEL-OUT"),
+        "the task's own output must survive without -q. stdout: {loud_out}",
+    );
+    assert!(
+        (loud_out.contains("> greet") && loud_out.contains("> echo SENTINEL-OUT"))
+            || loud_err.contains("npm notice run"),
+        "npm host banner expected on stdout (npm 11) or stderr (npm 12). stdout: {loud_out}; \
+         stderr: {loud_err}",
+    );
+
+    let quiet = run_in(
+        proj.path(),
+        &[("NPM_CONFIG_LOGLEVEL", "notice")],
+        &["-q", "greet"],
+    );
+    let quiet_out = String::from_utf8_lossy(&quiet.stdout);
+    let quiet_err = String::from_utf8_lossy(&quiet.stderr);
+    assert!(
+        quiet.status.success(),
+        "run -q greet should succeed. stderr: {}",
+        String::from_utf8_lossy(&quiet.stderr),
+    );
+    assert!(
+        quiet_out.lines().any(|line| line == "SENTINEL-OUT"),
+        "the task's own output must survive -q. stdout: {quiet_out}",
+    );
+    assert!(
+        !quiet_out.contains("> greet")
+            && !quiet_out.contains("> echo SENTINEL-OUT")
+            && !quiet_err.contains("npm notice run"),
+        "-q must silence npm's host banner on either stream (#93). stdout: {quiet_out}; stderr: \
+         {quiet_err}",
+    );
+}
+
+/// #93 acceptance: a script that calls `runner` again inherits the quiet level
+/// via the exported `RUNNER_QUIET`, so the nested npm banner is silenced too.
+#[test]
+fn quiet_propagates_to_nested_runner() {
+    if !tool_available("npm") {
+        eprintln!("skipping: `npm` not found on PATH");
+        return;
+    }
+    let nested = format!("{} inner", run_binary().display());
+    let scripts = format!(
+        "{{ \"scripts\": {{ \"build\": \"{}\", \"inner\": \"echo INNER-OUT\" }} }}\n",
+        nested.replace('\\', "\\\\"),
+    );
+    let proj = TempProject::new("npm-nested-quiet")
+        .file("package.json", &scripts)
+        .file("package-lock.json", "{}\n");
+
+    let output = run_in(proj.path(), &[], &["-q", "build"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "run -q build should succeed. stderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        stdout.contains("INNER-OUT"),
+        "the nested task's output must survive. stdout: {stdout}",
+    );
+    assert!(
+        !stdout.contains("> build") && !stdout.contains("> inner"),
+        "both the outer and inherited-quiet inner npm banners must be gone. stdout: {stdout}",
     );
 }

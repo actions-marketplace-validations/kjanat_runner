@@ -10,7 +10,7 @@
  * `GITHUB_ACTIONS=true`), a dev machine only ever has native binaries for its
  * own host, so a bare local run: builds the host's own tarball with
  * `cargo bbr` if it's missing, and treats every other target's missing
- * tarball as skippable (same as `--skip-missing`) instead of failing — a
+ * tarball as skippable (same as `--skip-missing`) instead of failing; a
  * plain `build-packages` "just works" for whatever platform you're on.
  *
  * Usage:
@@ -42,7 +42,7 @@ const FACADE_BIN_FILES = ["runner.cjs", "run.cjs"] as const;
 const FACADE_LIB_FILES = ["resolve.cjs", "launch.cjs"] as const;
 
 // npm allows multiple shapes for several `package.json` fields. Cargo's
-// `package.metadata` is user-defined freeform JSON — the user could put any
+// `package.metadata` is user-defined freeform JSON; the user could put any
 // of these shapes (or a typo, or a number) under `metadata.npm.repository`
 // and Cargo wouldn't care. We narrow at parse time so a malformed manifest
 // fails the build with a useful pointer instead of producing a garbage
@@ -59,7 +59,7 @@ interface CargoManifest {
 	// Top-level Cargo fields. Both are always strings when Cargo emits them.
 	homepage?: string;
 	repository?: string;
-	// Untyped on purpose — every access goes through a narrowing helper.
+	// Untyped on purpose, every access goes through a narrowing helper.
 	metadata?: unknown;
 }
 
@@ -224,7 +224,7 @@ function readCargoManifest(): CargoManifest {
 		: [];
 	// Single workspace member: that's the package. Multi-member workspace:
 	// match the first default member by id (Cargo's own "what does a bare
-	// `cargo build` build" answer) — falls back to the first package so a
+	// `cargo build` build" answer). Falls back to the first package so a
 	// non-virtual workspace without explicit defaults still resolves.
 	const pickById = defaults[0]
 		? envelope.packages.find((p): p is Record<string, unknown> => isObject(p) && p.id === defaults[0])
@@ -325,9 +325,9 @@ const ansi = stdout.isTTY
 		reset: "",
 	};
 
-type Libc = "glibc" | "musl";
+export type Libc = "glibc" | "musl";
 
-interface Target {
+export interface Target {
 	pkg: string;
 	rust: string;
 	os: NodeJS.Platform[];
@@ -339,7 +339,7 @@ interface Target {
 	experimental?: boolean;
 }
 
-interface Matrix {
+export interface Matrix {
 	facade: string;
 	scope: string;
 	binaries: string[];
@@ -549,7 +549,7 @@ async function buildFacade(
 
 	// Cargo metadata wins over the template for fields it owns (license,
 	// author, homepage, repository, bugs, engines). Keeps the facade and
-	// sub-packages in lockstep on engines/runtime contract — drop those
+	// sub-packages in lockstep on engines/runtime contract; drop those
 	// fields from the template so there's only one source of truth.
 	const files = Array.isArray(template.files) ? [...template.files] : [];
 	if (manFiles.length > 0 && !files.includes("man/")) files.push("man/");
@@ -744,7 +744,7 @@ async function writePlatformBinaries(
  * @param version - Version string to set on the package
  * @param meta - Additional npm fields (derived from Cargo metadata) to merge into the package.json
  * @returns The package.json object containing `name`, `version`, `description`,
- * merged `meta`, platform `os`/`cpu` (and optional `libc`), restricted `exports`, `directories.bin`, and `files`
+ * merged `meta`, platform `os`/`cpu` (and optional `libc`), `bin`, restricted `exports`, and `files`
  */
 function platformPackageJson(
 	matrix: Matrix,
@@ -762,7 +762,7 @@ function platformPackageJson(
 			"task-runner",
 			...target.os,
 			...target.cpu,
-			...(target.libc ? [target.libc] : []),
+			...(target.libc ?? []),
 		]),
 	];
 	return {
@@ -770,14 +770,17 @@ function platformPackageJson(
 		version,
 		description: `Prebuilt ${
 			matrix.binaries.join(" + ")
-		} ${target.rust} binaries for ${matrix.facade}; selected automatically by npm, not for direct use.`,
+		} ${target.rust} binaries for ${matrix.facade}; selected automatically by npm, also runnable standalone via npx.`,
 		keywords,
 		...meta,
 		os: target.os,
 		cpu: target.cpu,
 		...(target.libc ? { libc: target.libc } : {}),
+		// npm chmods bin targets at link time; a `directories.bin` alongside `bin` is an error.
+		bin: Object.fromEntries(
+			matrix.binaries.map((name) => [name, `bin/${name}${target.os.includes("win32") ? ".exe" : ""}`]),
+		),
 		exports: { "./package.json": "./package.json" },
-		directories: { bin: "./bin" },
 		files: ["bin/"],
 	};
 }
@@ -799,6 +802,13 @@ function platformReadme(matrix: Matrix, target: Target): string {
 	const noun = matrix.binaries.length === 1 ? "binary" : "binaries";
 	const platform = [...target.os, ...target.cpu, ...(target.libc ? [target.libc] : [])].join(" · ");
 
+	const primary = matrix.binaries[0];
+	const examples = [
+		`npx --package=${packageName} ${primary} install -f build test`,
+		`npx --package=${packageName} ${primary} list`,
+		...matrix.binaries.slice(1).map((name) => `npx --package=${packageName} ${name} <task>`),
+	].join("\n");
+
 	return `# ${packageName}
 
 Prebuilt ${binaries} ${noun} for **${platform}** (rustc target \`${target.rust}\`).
@@ -806,7 +816,7 @@ The platform-specific package of [\`${matrix.facade}\`](https://npm.im/${matrix.
 
 ## Do I install this?
 
-No. Install the main package and npm picks the matching binary for your platform automatically:
+Usually not. Install the main package and npm picks the matching binary for your platform automatically:
 
 \`\`\`sh
 npm install ${matrix.facade}
@@ -815,7 +825,19 @@ npm install ${matrix.facade}
 This package is listed in \`${matrix.facade}\`'s \`optionalDependencies\`. npm resolves the one
 whose \`os\`/\`cpu\`${target.libc ? "/`libc`" : ""} matches your machine and skips the rest, so the wrapper
 finds these binaries with no postinstall step. Depending on it directly pins you to a single
-platform, so install \`${matrix.facade}\` instead.
+platform, so prefer \`${matrix.facade}\` for anything portable.
+
+## Standalone use
+
+The package is a working CLI in its own right; its bins point straight at the bundled
+${binaries} binaries, so on a matching machine it runs without the facade:
+
+\`\`\`sh
+${examples}
+\`\`\`
+
+Useful when you want a platform-pinned install (e.g. a locked-down CI image) without
+pulling the facade and its sibling platform packages into the resolution.
 
 ## Contents
 

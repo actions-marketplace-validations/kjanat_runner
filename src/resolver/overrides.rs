@@ -1,4 +1,4 @@
-//! Override construction — `impl ResolutionOverrides` plus the CLI/env
+//! Override construction, `impl ResolutionOverrides` plus the CLI/env
 //! parsers that feed it. Policy parsing lives in [`super::policies`];
 //! the data shapes live in [`super::types`].
 
@@ -8,15 +8,18 @@ use anyhow::{Result, anyhow};
 
 use super::join_labels;
 use super::policies::{
-    is_env_truthy, parse_fallback_label, parse_mismatch_label, parse_prefer_runners,
-    parse_tasks_overrides, parse_tasks_prefer, resolve_failure_policy, resolve_fallback_policy,
-    resolve_mismatch_policy,
+    is_env_truthy, parse_collision_label, parse_fallback_label, parse_host_stream_label,
+    parse_mismatch_label, parse_prefer_runners, parse_quiet_env, parse_runtime_label,
+    parse_tasks_overrides, parse_tasks_prefer, parse_tasks_verbosity, resolve_failure_policy,
+    resolve_fallback_policy, resolve_mismatch_policy,
 };
 use super::types::{
-    DiagnosticFlags, ExplainSource, OverrideOrigin, OverrideSources, PmOverride,
-    ResolutionOverrides, RunnerOverride, ScriptPolicy, SourceValue,
+    CliOverrides, CollisionPolicy, DiagnosticFlags, ExplainSource, OverrideOrigin, OverrideSources,
+    PmOverride, QuietSource, ResolutionOverrides, RunnerOverride, RuntimeOverride, ScriptPolicy,
+    SourceValue,
 };
 use crate::config::{LoadedConfig, parse_node_pm, parse_python_pm};
+use crate::tool::{QuietLevel, Stream};
 use crate::types::{DetectionWarning, Ecosystem, PackageManager, TaskRunner};
 
 impl ResolutionOverrides {
@@ -35,20 +38,14 @@ impl ResolutionOverrides {
     /// task runner, or fallback policy, or if a `runner.toml` field contains
     /// a PM that does not belong to its target ecosystem.
     pub(crate) fn from_cli_and_env(
-        cli_pm: Option<&str>,
-        cli_runner: Option<&str>,
-        cli_fallback: Option<&str>,
-        cli_on_mismatch: Option<&str>,
-        diagnostics: DiagnosticFlags,
+        overrides: CliOverrides<'_>,
+        diagnostics: DiagnosticFlags<'_>,
         failure: crate::cli::ChainFailureFlags,
         config: Option<&LoadedConfig>,
     ) -> Result<Self> {
         let env = EnvSnapshot::capture();
         let cli = CliSides {
-            pm: cli_pm,
-            runner: cli_runner,
-            fallback: cli_fallback,
-            on_mismatch: cli_on_mismatch,
+            overrides,
             diagnostics,
             failure,
         };
@@ -56,7 +53,7 @@ impl ResolutionOverrides {
     }
 
     /// Lenient sibling of [`Self::from_cli_and_env`] for commands that
-    /// must keep working when the *environment* is misconfigured —
+    /// must keep working when the *environment* is misconfigured.
     /// `runner doctor` exists to diagnose exactly that, so it can't die
     /// on the condition it should report. Invalid env-sourced override
     /// values are blanked and returned as
@@ -69,20 +66,14 @@ impl ResolutionOverrides {
     /// unparseable env override values: bad CLI values, invalid
     /// `runner.toml` fields, conflicting failure-policy toggles.
     pub(crate) fn from_cli_and_env_lenient(
-        cli_pm: Option<&str>,
-        cli_runner: Option<&str>,
-        cli_fallback: Option<&str>,
-        cli_on_mismatch: Option<&str>,
-        diagnostics: DiagnosticFlags,
+        overrides: CliOverrides<'_>,
+        diagnostics: DiagnosticFlags<'_>,
         failure: crate::cli::ChainFailureFlags,
         config: Option<&LoadedConfig>,
     ) -> Result<(Self, Vec<DetectionWarning>)> {
         let env = EnvSnapshot::capture();
         let cli = CliSides {
-            pm: cli_pm,
-            runner: cli_runner,
-            fallback: cli_fallback,
-            on_mismatch: cli_on_mismatch,
+            overrides,
             diagnostics,
             failure,
         };
@@ -93,7 +84,7 @@ impl ResolutionOverrides {
     /// pre-validates every env-sourced string field, blanking invalid
     /// values into warnings, then delegates to [`Self::from_sources`].
     ///
-    /// Mirrors [`parse_override`] precedence exactly — an env value
+    /// Mirrors [`parse_override`] precedence exactly: an env value
     /// shadowed by a CLI value is never parsed by the strict path, so
     /// it is not validated (or warned about) here either.
     ///
@@ -110,6 +101,12 @@ impl ResolutionOverrides {
         lenient_env_field(&mut sources.runner, "RUNNER_RUNNER", &mut warnings, |raw| {
             parse_runner_label(raw).map(drop)
         });
+        lenient_env_field(
+            &mut sources.runtime,
+            "RUNNER_RUNTIME",
+            &mut warnings,
+            |raw| parse_runtime_label(raw).map(drop),
+        );
         lenient_env_field(
             &mut sources.fallback,
             "RUNNER_FALLBACK",
@@ -139,6 +136,51 @@ impl ResolutionOverrides {
             &mut warnings,
             |raw| parse_script_policy_label(raw).map(drop),
         );
+        lenient_env_field(
+            &mut sources.install_on_collision,
+            "RUNNER_INSTALL_ON_COLLISION",
+            &mut warnings,
+            |raw| parse_collision_label(raw).map(drop),
+        );
+        lenient_env_bool(
+            &mut sources.no_warnings,
+            "RUNNER_NO_WARNINGS",
+            &mut warnings,
+        );
+        // `RUNNER_QUIET` accepts a numeric level (`0..3`) or a truthy word
+        // (level 1), so it validates against `parse_quiet_env` rather than the
+        // plain-bool path. A CLI `-q` count shadows the env, mirroring
+        // `lenient_env_field`. Ordered here (between no-warnings and explain)
+        // to keep warning emission in the historical env-field order.
+        if sources.quiet.cli == 0
+            && let Some(raw) = sources.quiet.env.map(str::trim).filter(|s| !s.is_empty())
+            && parse_quiet_env(raw).is_none()
+        {
+            let sanitized = sanitize_raw_label(raw);
+            warnings.push(DetectionWarning::InvalidEnvOverride {
+                var: "RUNNER_QUIET",
+                raw: sanitized.clone(),
+                message: sanitize_error_message(
+                    raw,
+                    &sanitized,
+                    "expected a level 0-3 or a boolean (1/true/yes/on)",
+                ),
+            });
+            sources.quiet.env = None;
+        }
+        lenient_env_field(
+            &mut sources.host_stream,
+            "RUNNER_HOST_STREAM",
+            &mut warnings,
+            |raw| parse_host_stream_label(raw).map(drop),
+        );
+        for (field, var) in [
+            (&mut sources.explain, "RUNNER_EXPLAIN"),
+            (&mut sources.keep_going, "RUNNER_KEEP_GOING"),
+            (&mut sources.kill_on_fail, "RUNNER_KILL_ON_FAIL"),
+        ] {
+            lenient_env_bool(field, var, &mut warnings);
+        }
         let overrides = Self::from_sources(sources)?;
         Ok((overrides, warnings))
     }
@@ -175,6 +217,7 @@ impl ResolutionOverrides {
             |runner, origin| RunnerOverride { runner, origin },
         )?;
 
+        let runtime = resolve_runtime(&sources)?;
         let fallback =
             resolve_fallback_policy(sources.fallback.cli, sources.fallback.env, sources.config)?;
         let on_mismatch = resolve_mismatch_policy(
@@ -184,7 +227,7 @@ impl ResolutionOverrides {
         )?;
         // `[tasks]` (rank-only, PM-aware) supersedes the deprecated
         // `[task_runner].prefer` (restrictive, runners-only). When the new
-        // section carries anything, the legacy list is ignored entirely — the
+        // section carries anything, the legacy list is ignored entirely; the
         // config loader has already emitted the deprecation warning.
         //
         // "Carries anything" is judged on the *raw* config fields, not the
@@ -192,12 +235,17 @@ impl ResolutionOverrides {
         // but resolves to no `TaskSource` (see `resolve_source_label`), so
         // checking `prefer_sources.is_empty()` would wrongly treat an
         // explicit-but-source-less `prefer` list as absent and fall through
-        // to the legacy, more restrictive list.
-        let tasks_section_set = sources.config.is_some_and(|c| {
-            !c.config.tasks.prefer.is_empty() || !c.config.tasks.overrides.is_empty()
-        });
+        // to the legacy, more restrictive list. Only signals that affect
+        // *source selection* count — a global `prefer` rank, an `overrides`
+        // pin, or a task entry with a source pin; a verbosity-only
+        // `[tasks.<name>]` entry names no source and must not supersede (see
+        // `TasksSection::supersedes_legacy_prefer`).
+        let tasks_section_set = sources
+            .config
+            .is_some_and(|c| c.config.tasks.supersedes_legacy_prefer());
         let prefer_sources = parse_tasks_prefer(sources.config)?;
         let task_source_overrides = parse_tasks_overrides(sources.config)?;
+        let task_verbosity = parse_tasks_verbosity(sources.config)?;
         let prefer_runners = if tasks_section_set {
             Vec::new()
         } else {
@@ -205,7 +253,7 @@ impl ResolutionOverrides {
         };
         let no_warnings =
             sources.no_warnings.cli || sources.no_warnings.env.is_some_and(is_env_truthy);
-        let quiet = sources.quiet.cli || sources.quiet.env.is_some_and(is_env_truthy);
+        let (quiet_level, host_stream) = resolve_verbosity(&sources)?;
         let explain = sources.explain.cli || sources.explain.env.is_some_and(is_env_truthy);
         let failure_policy =
             resolve_failure_policy(sources.keep_going, sources.kill_on_fail, sources.config)?;
@@ -221,6 +269,7 @@ impl ResolutionOverrides {
         let parallel_grouped = sources.config.is_some_and(|c| c.config.parallel.grouped);
         let install_pms = parse_install_pms(&sources)?;
         let script_policy = parse_install_scripts(&sources)?;
+        let on_collision = parse_install_on_collision(&sources)?;
 
         let mut pm_by_ecosystem = HashMap::new();
         if let Some(loaded) = sources.config {
@@ -254,13 +303,16 @@ impl ResolutionOverrides {
             pm,
             pm_by_ecosystem,
             runner,
+            runtime,
             prefer_runners,
             prefer_sources,
             task_source_overrides,
             fallback,
             on_mismatch,
             no_warnings,
-            quiet,
+            quiet_level,
+            host_stream,
+            task_verbosity,
             explain,
             failure_policy,
             group_output,
@@ -268,6 +320,11 @@ impl ResolutionOverrides {
             parallel_grouped,
             install_pms,
             script_policy,
+            on_collision,
+            // Set in `dispatch`, which is the first place a resolved project
+            // root and the inherited `RUNNER_WARNED_ROOT` marker are both in
+            // hand. Nothing to capture from `sources`.
+            parent_warned: false,
             // Set by a parent runner that already opened a GHA group (see
             // `crate::cmd::GROUP_ACTIVE_ENV`), captured into `sources` so this
             // stays a pure function of its inputs. An internal nesting signal,
@@ -278,6 +335,40 @@ impl ResolutionOverrides {
             parent_group_open: sources.group_active.is_some_and(is_env_truthy),
         })
     }
+}
+
+/// Resolve the JS-runtime override: `--runtime` / `RUNNER_RUNTIME` first,
+/// then `[runtime].js`. The config layer is folded in here rather than in
+/// [`parse_override`], which only knows the CLI and env sides.
+fn resolve_runtime(sources: &OverrideSources<'_>) -> Result<Option<RuntimeOverride>> {
+    parse_override(
+        sources.runtime.cli,
+        sources.runtime.env,
+        &RUNTIME_SOURCE_NAMES,
+        parse_runtime_label,
+        |runtime, origin| RuntimeOverride { runtime, origin },
+    )?
+    .map_or_else(
+        || resolve_config_runtime(sources.config),
+        |over| Ok(Some(over)),
+    )
+}
+
+/// `[runtime].js`, the config layer of the runtime override. Returns `None`
+/// when no config is loaded or the key is absent.
+fn resolve_config_runtime(config: Option<&LoadedConfig>) -> Result<Option<RuntimeOverride>> {
+    let Some(loaded) = config else {
+        return Ok(None);
+    };
+    let Some(raw) = loaded.config.runtime.js.as_deref() else {
+        return Ok(None);
+    };
+    Ok(Some(RuntimeOverride {
+        runtime: parse_runtime_label(raw)?,
+        origin: OverrideOrigin::ConfigFile {
+            path: loaded.path.clone(),
+        },
+    }))
 }
 
 /// Resolve the `runner install` PM allowlist: `RUNNER_INSTALL_PMS` (env,
@@ -317,7 +408,7 @@ fn parse_install_pms(sources: &OverrideSources<'_>) -> Result<Vec<PackageManager
 /// Resolve the `runner install` lifecycle-script policy: `RUNNER_INSTALL_SCRIPTS`
 /// (env) wins over `[install].scripts` (config). The CLI `--no-scripts` /
 /// `--scripts` flags are layered on top later, at the dispatch boundary, so they
-/// are not consulted here. Unset on both sides yields [`ScriptPolicy::Default`] —
+/// are not consulted here. Unset on both sides yields [`ScriptPolicy::Default`]:
 /// each package manager keeps its own default.
 ///
 /// # Errors
@@ -344,8 +435,31 @@ fn parse_install_scripts(sources: &OverrideSources<'_>) -> Result<ScriptPolicy> 
     Ok(ScriptPolicy::Default)
 }
 
+/// `RUNNER_INSTALL_ON_COLLISION` (env) → `[install].on_collision` (config),
+/// highest first. Absent leaves [`CollisionPolicy::Resolve`].
+fn parse_install_on_collision(sources: &OverrideSources<'_>) -> Result<CollisionPolicy> {
+    if let Some(raw) = sources
+        .install_on_collision
+        .env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_collision_label(raw)
+            .map_err(|err| anyhow!("RUNNER_INSTALL_ON_COLLISION: {err}"));
+    }
+    if let Some(raw) = sources
+        .config
+        .and_then(|loaded| loaded.config.install.on_collision.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_collision_label(raw).map_err(|err| anyhow!("[install].on_collision: {err}"));
+    }
+    Ok(CollisionPolicy::default())
+}
+
 /// Parse a single `deny`/`allow` script-policy label (case-sensitive,
-/// lowercase-only — matching the sibling enum-label parsers and the
+/// lowercase-only, matching the sibling enum-label parsers and the
 /// committed JSON Schema enum).
 ///
 /// # Errors
@@ -353,25 +467,32 @@ fn parse_install_scripts(sources: &OverrideSources<'_>) -> Result<ScriptPolicy> 
 /// Returns an error naming the (sanitized) value when it is neither `deny`
 /// nor `allow`.
 fn parse_script_policy_label(raw: &str) -> Result<ScriptPolicy> {
-    match raw.trim() {
-        "deny" => Ok(ScriptPolicy::Deny),
-        "allow" => Ok(ScriptPolicy::Allow),
-        _ => Err(anyhow!(
-            "unknown script policy \"{}\"; expected \"deny\" or \"allow\"",
-            sanitize_raw_label(raw),
-        )),
-    }
+    let trimmed = raw.trim();
+    ScriptPolicy::SETTABLE
+        .into_iter()
+        .find(|policy| policy.label() == Some(trimmed))
+        .ok_or_else(|| {
+            anyhow!(
+                "unknown script policy \"{}\"; expected \"{}\"",
+                sanitize_raw_label(raw),
+                ScriptPolicy::SETTABLE
+                    .iter()
+                    .filter_map(|p| p.label())
+                    .collect::<Vec<_>>()
+                    .join("\" or \""),
+            )
+        })
 }
 
-/// Validate a loaded `runner.toml` in isolation — no CLI or environment
-/// layer — by running it through the real override builder. Every field is
+/// Validate a loaded `runner.toml` in isolation, no CLI or environment
+/// layer, by running it through the real override builder. Every field is
 /// parsed exactly as a live dispatch would parse it (PM names, task-runner
 /// `prefer` list, `fallback` / `on_mismatch` policies), and the in-file
 /// `[chain]` failure-policy conflict (`keep_going` and `kill_on_fail` both
 /// `true`) surfaces here too: with no env var to neutralize a side, the
 /// same [`ResolveError::ConflictingFailurePolicy`] the resolver raises at
 /// dispatch time fires during construction. Delegating keeps `config
-/// validate` honest — it can never accept a file a real run would reject.
+/// validate` honest: it can never accept a file a real run would reject.
 ///
 /// # Errors
 ///
@@ -669,11 +790,8 @@ mod tests {
 /// instead of threading seven loose parameters.
 #[derive(Clone, Copy)]
 struct CliSides<'a> {
-    pm: Option<&'a str>,
-    runner: Option<&'a str>,
-    fallback: Option<&'a str>,
-    on_mismatch: Option<&'a str>,
-    diagnostics: DiagnosticFlags,
+    overrides: CliOverrides<'a>,
+    diagnostics: DiagnosticFlags<'a>,
     failure: crate::cli::ChainFailureFlags,
 }
 
@@ -683,15 +801,18 @@ struct CliSides<'a> {
 struct EnvSnapshot {
     pm: Option<String>,
     runner: Option<String>,
+    runtime: Option<String>,
     fallback: Option<String>,
     on_mismatch: Option<String>,
     no_warnings: Option<String>,
     quiet: Option<String>,
+    host_stream: Option<String>,
     explain: Option<String>,
     keep_going: Option<String>,
     kill_on_fail: Option<String>,
     install_pms: Option<String>,
     install_scripts: Option<String>,
+    install_on_collision: Option<String>,
     group_active: Option<String>,
 }
 
@@ -702,15 +823,18 @@ impl EnvSnapshot {
         Self {
             pm: std::env::var("RUNNER_PM").ok(),
             runner: std::env::var("RUNNER_RUNNER").ok(),
+            runtime: std::env::var("RUNNER_RUNTIME").ok(),
             fallback: std::env::var("RUNNER_FALLBACK").ok(),
             on_mismatch: std::env::var("RUNNER_ON_MISMATCH").ok(),
             no_warnings: std::env::var("RUNNER_NO_WARNINGS").ok(),
             quiet: std::env::var("RUNNER_QUIET").ok(),
+            host_stream: std::env::var("RUNNER_HOST_STREAM").ok(),
             explain: std::env::var("RUNNER_EXPLAIN").ok(),
             keep_going: std::env::var("RUNNER_KEEP_GOING").ok(),
             kill_on_fail: std::env::var("RUNNER_KILL_ON_FAIL").ok(),
             install_pms: std::env::var("RUNNER_INSTALL_PMS").ok(),
             install_scripts: std::env::var("RUNNER_INSTALL_SCRIPTS").ok(),
+            install_on_collision: std::env::var("RUNNER_INSTALL_ON_COLLISION").ok(),
             group_active: std::env::var(crate::cmd::GROUP_ACTIVE_ENV).ok(),
         }
     }
@@ -724,28 +848,36 @@ impl EnvSnapshot {
     ) -> OverrideSources<'a> {
         OverrideSources {
             pm: SourceValue {
-                cli: cli.pm,
+                cli: cli.overrides.pm,
                 env: self.pm.as_deref(),
             },
             runner: SourceValue {
-                cli: cli.runner,
+                cli: cli.overrides.runner,
                 env: self.runner.as_deref(),
             },
+            runtime: SourceValue {
+                cli: cli.overrides.runtime,
+                env: self.runtime.as_deref(),
+            },
             fallback: SourceValue {
-                cli: cli.fallback,
+                cli: cli.overrides.fallback,
                 env: self.fallback.as_deref(),
             },
             on_mismatch: SourceValue {
-                cli: cli.on_mismatch,
+                cli: cli.overrides.on_mismatch,
                 env: self.on_mismatch.as_deref(),
             },
             no_warnings: ExplainSource {
                 cli: cli.diagnostics.no_warnings,
                 env: self.no_warnings.as_deref(),
             },
-            quiet: ExplainSource {
+            quiet: QuietSource {
                 cli: cli.diagnostics.quiet,
                 env: self.quiet.as_deref(),
+            },
+            host_stream: SourceValue {
+                cli: cli.diagnostics.host_stream,
+                env: self.host_stream.as_deref(),
             },
             explain: ExplainSource {
                 cli: cli.diagnostics.explain,
@@ -767,16 +899,68 @@ impl EnvSnapshot {
                 cli: None,
                 env: self.install_scripts.as_deref(),
             },
+            install_on_collision: SourceValue {
+                cli: None,
+                env: self.install_on_collision.as_deref(),
+            },
             group_active: self.group_active.as_deref(),
             config,
         }
     }
 }
 
+/// Resolve the two global verbosity axes from CLI + env.
+///
+/// Quiet level follows the resolver-wide **CLI > env** precedence: the CLI
+/// repeat count (`-q`/`-qq`/`-qqq`) wins whenever the flag was passed
+/// (`cli > 0`), else the env value (`RUNNER_QUIET` numeric `0..3` or a truthy
+/// word → level 1) applies. On the old `{off, on}` bool this is identical to
+/// `cli || env` (a set flag was already the ceiling); unlike a `max`, env can
+/// no longer escalate a passed `-q` up to `Silent`. Stream takes CLI
+/// `--host-stream` first, then `RUNNER_HOST_STREAM`; an unrecognized env value
+/// falls back to the default — the same leniency the quiet axis gives bad env —
+/// rather than aborting the run (the doctor/lenient path warns instead). A
+/// bad explicit `--host-stream` still errors. Per-task
+/// `[tasks.<name>].verbosity` config layers under both at dispatch.
+fn resolve_verbosity(sources: &OverrideSources<'_>) -> Result<(QuietLevel, Stream)> {
+    // CLI count wins outright when passed, so env can neither escalate past nor
+    // undercut an explicit `-q`; env applies only when no `-q` was given.
+    let quiet_level = if sources.quiet.cli > 0 {
+        QuietLevel::from_count(sources.quiet.cli)
+    } else {
+        sources
+            .quiet
+            .env
+            .and_then(parse_quiet_env)
+            .unwrap_or(QuietLevel::Off)
+    };
+
+    let host_stream = match sources
+        .host_stream
+        .cli
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // An explicit `--host-stream` stays strict (clap already validated it).
+        Some(raw) => parse_host_stream_label(raw)?,
+        // A typo'd `RUNNER_HOST_STREAM` env value is lenient here, mirroring the
+        // quiet axis (`parse_quiet_env(...).unwrap_or(Off)`): it falls back to
+        // the default instead of aborting every `run`. The doctor path warns.
+        None => sources
+            .host_stream
+            .env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| parse_host_stream_label(raw).ok())
+            .unwrap_or(Stream::Inherit),
+    };
+    Ok((quiet_level, host_stream))
+}
+
 /// Pre-validate one env-sourced override field for the lenient
 /// constructor. The env side is only consulted (and therefore only
-/// validated) when the CLI side is unset or whitespace-only — exactly
-/// the precedence [`parse_override`] applies — so CLI-shadowed env
+/// validated) when the CLI side is unset or whitespace-only, exactly
+/// the precedence [`parse_override`] applies, so CLI-shadowed env
 /// garbage stays invisible, same as the strict path. An invalid env
 /// value is blanked from `field` and reported as a warning carrying
 /// the sanitized value and the bare parse error.
@@ -803,6 +987,40 @@ fn lenient_env_field(
     }
 }
 
+/// Boolean counterpart of [`lenient_env_field`]: a `RUNNER_*` toggle
+/// whose value is not a recognized boolean token warns and is ignored
+/// instead of silently reading as truthy. Without this, a typo like
+/// `RUNNER_KEEP_GOING=flase` turned the knob ON, the opposite of the
+/// user's clear intent. Recognized (case-insensitive): `1`, `true`,
+/// `yes`, `on` / `0`, `false`, `no`, `off`; blank stays "unset" per the
+/// resolver-wide convention. A set CLI flag shadows the env value, so it
+/// isn't validated (or warned about) then, mirroring
+/// [`lenient_env_field`].
+fn lenient_env_bool(
+    field: &mut ExplainSource<'_>,
+    var: &'static str,
+    warnings: &mut Vec<DetectionWarning>,
+) {
+    if field.cli {
+        return;
+    }
+    let Some(raw) = field.env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let recognized = super::policies::ENV_BOOL_TRUTHY
+        .iter()
+        .chain(super::policies::ENV_BOOL_FALSY)
+        .any(|token| raw.eq_ignore_ascii_case(token));
+    if !recognized {
+        warnings.push(DetectionWarning::InvalidEnvOverride {
+            var,
+            raw: sanitize_raw_label(raw),
+            message: "expected a boolean: 1|true|yes|on or 0|false|no|off".to_string(),
+        });
+        field.env = None;
+    }
+}
+
 fn sanitize_error_message(raw: &str, sanitized: &str, message: &str) -> String {
     let escaped: String = raw.chars().flat_map(char::escape_debug).collect();
     message.replace(raw, sanitized).replace(&escaped, sanitized)
@@ -820,6 +1038,13 @@ const RUNNER_SOURCE_NAMES: SourceNames = SourceNames {
     cli: "--runner",
     env: "RUNNER_RUNNER",
     example: "just",
+};
+
+/// Source names for the JS-runtime override.
+const RUNTIME_SOURCE_NAMES: SourceNames = SourceNames {
+    cli: "--runtime",
+    env: "RUNNER_RUNTIME",
+    example: "bun",
 };
 
 /// The user-facing names of one override's sources, used to attribute
