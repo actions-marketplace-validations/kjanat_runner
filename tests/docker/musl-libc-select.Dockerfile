@@ -2,14 +2,14 @@
 # installed? Pure Alpine, no libc6-compat to mask a wrong choice. The build is
 # the test. Uses the working-tree resolver against registry platform packages.
 #
-#   docker build -f tests/docker/musl-libc-select.Dockerfile \
-#     --build-arg VER=0.25.1 --progress=plain --no-cache -t runner-musl-libc-test .
+# docker build -f tests/docker/musl-libc-select.Dockerfile \
+# --build-arg VER=0.27.0 --progress=plain --no-cache -t runner-musl-libc-test .
 # Index digest, not a per-platform one: the build has to resolve to the host's
 # architecture. A `linux/386` manifest digest here makes `process.arch` report
 # `ia32`, and no Linux GNU/musl pair is published for it.
 FROM alpine:latest@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 
-ARG VER=0.25.1
+ARG VER=0.27.0
 ENV RR_ROOT=/usr/local/lib/node_modules/runner-run
 
 RUN set -eux; \
@@ -18,7 +18,7 @@ RUN set -eux; \
         || { echo "FAIL: not a pure musl environment"; exit 1; }; \
     npm i -g --omit=dev "runner-run@${VER}"
 
-COPY npm/facade/lib/resolve.cjs /usr/local/lib/node_modules/runner-run/lib/resolve.cjs
+COPY packaging/npm/facade/lib/resolve.cjs /usr/local/lib/node_modules/runner-run/lib/resolve.cjs
 
 # npm honours the `libc` field, so the GNU sibling has to be planted by hand.
 # That tree is what Bun and Deno produce on their own.

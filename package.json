@@ -4,32 +4,36 @@
 	"type": "module",
 	"workspaces": [
 		"site",
-		"npm/facade"
+		"packaging/npm/facade"
 	],
 	"scripts": {
-		"fmt": "bunx dprint fmt",
-		"fmt:check": "bunx dprint check",
-		"fmt:update": "bunx dprint config update --yes",
-		"test:facade": "bun test npm/facade/test/",
+		"fmt": "kfmt",
+		"fmt:check": "kprint check",
+		"fmt:update": "kprint config update --yes",
+		"test:facade": "bun test packaging/npm/facade/test/",
 		"typecheck": "tsc --noEmit"
 	},
 	"devDependencies": {
+		"@kjanat/fmt": "catalog:",
+		"@kprint/kprint": "catalog:",
 		"@types/bun": "catalog:",
 		"@types/node": "catalog:",
 		"runner-run": "catalog:",
 		"typescript": "catalog:"
 	},
-	"packageManager": "bun@1.3.14",
+	"packageManager": "bun@1.5.0",
 	"volta": {
-		"node": "26.4.0",
-		"npm": "11.17.0"
+		"node": "26.15.1",
+		"npm": "12.2.3"
 	},
 	"catalog": {
-		"@biomejs/biome": "^2",
-		"@types/bun": "^1.3",
+		"@biomejs/biome": "^2.5",
+		"@types/bun": "^1.4",
 		"@types/node": ">=22.18.0",
-		"runner-run": "npm:runner-run@^0.25",
-		"typescript": "^6",
-		"wrangler": "^4"
+		"runner-run": "npm:runner-run@^0.28.0",
+		"typescript": "^7",
+		"wrangler": "^4",
+		"@kjanat/fmt": "^0.72.0",
+		"@kprint/kprint": "^0.72.0"
 	}
 }

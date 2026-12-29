@@ -1,29 +1,29 @@
-#:schema https://gist.githubusercontent.com/kjanat/1172d9d2d6dbe7c6d9983aaabef2eea5/raw/cargo-config.bundle.json
+#:schema https://www.schemastore.org/cargo-config.json
 
 [alias]
 # one-letter
 f = "format"
-i = "install --path ."
+i = "install --path crates/cli"
 l = "lint"
-t = "test --all-features --all-targets"
+t = "test --workspace --all-features --all-targets"
 
 # other short
 bb  = "build --bin run --bin runner"
 bbr = "bb --release"
-cl  = "clippy --all-targets --all-features"
+cl  = "clippy --workspace --all-targets --all-features"
 dwn = "--config .cargo/nightly.toml doc --workspace --all-features"  # rustup run nightly cargo dwn
 rq  = "run --quiet"
 rr  = "run --release"
 
 # other
 comp   = "bin-runner -- completions"
-format = "bin-run -- --pm npm dprint fmt"
+format = "bin-run -- --pm npm kfmt"
 lint   = "cl -- -D warnings -D clippy::all"
 meta   = "metadata --format-version 1"
 
 # features
 man    = "rq --features man -- man"
-schema = "rq --features schema -- schema"
+schema = "rq -- schema"
 
 # bin commands
 bin-run     = "rq --bin run"
@@ -34,7 +34,7 @@ runner      = "bin-runner"
 
 # CI
 build-std = "-Z build-std=std,panic_abort build --locked --release --bin runner --bin run"
-dirtypub  = "publish --locked --allow-dirty"
+dirtypub  = "publish --locked --allow-dirty --workspace"
 
 # [target.<triple>]
 # linker = "…"              # linker to use

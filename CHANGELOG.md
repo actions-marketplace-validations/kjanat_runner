@@ -17,6 +17,878 @@ The format is based on [Keep a Changelog], and this project adheres to [Semantic
 - [ ] Move `Unreleased` entries into the new version section and rotate links.
 - [ ] Create and push a signed `vX.Y.Z` tag from `master`.
 - [ ] Minor bumps: after publish, raise the `runner-run` catalog range to `^0.Y` and refresh `bun.lock`; `@latest` breaks `--frozen-lockfile`.
+- [ ] First release with `runner-run-core`, `runner-run-schemes` and `runner-run-providers`: add a `CARGO_REGISTRY_TOKEN` secret to the `crates-io` environment, release, then add a trusted publisher for each (workflow `release.yml`, environment `crates-io`) and delete the secret.
+
+## [0.28.0] - 2026-10-11
+
+### Changed
+
+- `runner why` exits like `runner run --dry-run`. A refused, missing or
+  ambiguous plan exits non-zero, and the human report prints the refusal on
+  stderr (#170).
+- `list --json` and `doctor --json` report a task's `member` as its label,
+  which `run` accepts in `<member>:<task>`. Workspace members gain a `label`
+  field, and `workspace.current` is a label (#171).
+- A workspace member lists cargo's built-in commands and the aliases in its
+  own `.cargo/config.toml`. Aliases from an ancestor config are listed once,
+  at the root (#172).
+- Help and completions for `list`, `info`, `completions`, `why`, `config`,
+  `schema`, `lsp` and `man` omit global flags with no effect on them. The
+  flags still parse (#176).
+- `runner install` asks before it reaches the network only when
+  `--download`, `RUNNER_DOWNLOAD` or `download` in `runner.toml` sets the
+  policy. Unset, an install runs without a prompt (#167).
+- `runner why` and `--dry-run` follow the download policy. Under
+  `--no-download` they print the refusal `run` would hit and exit non-zero.
+  Under `ask` they note that a real run asks first (#178).
+- The home directory comes from the platform default everywhere:
+  `USERPROFILE` on Windows, `HOME` or the account database elsewhere (#174).
+- The `runner.toml` schema sets `x-tombi-toml-version` to `v1.1.0`, so tombi
+  accepts TOML 1.1 syntax in `runner.toml`. Tombi completion offers
+  `$tool_name`, `$task_name` and `$var_name` as the placeholder for a new
+  `[tools]`, `[tasks]` or `env` key. `tombi format` sorts each table into
+  the order `runner config init` writes: global settings first, then `env`,
+  `[tools]` and `[tasks]` from broadest to narrowest. `[install]` lists
+  `tools` first, the step install runs first, and a task's `output` comes
+  before its `env`, as at the top level.
+
+### Fixed
+
+- `runner why` and `runner doctor` build their plans as previews. A preview
+  skips the stand-in runtime, its temporary link and `--dry-run` traces.
+- The dispatch arrow names the task without its source qualifier
+  (`→ just lint-sh`).
+- Only `~` and `~/...` expand to the current user's home. `~name/...` stays
+  as written.
+- A user cargo alias that redefines `b`, `c`, `d`, `t`, `r` or `rm` is listed
+  with its own command, as cargo runs it. runner ignores a user alias named
+  after a built-in command such as `test`, as cargo does.
+- runner reads recipe descriptions from `[doc("…")]` attributes when `just`
+  is not installed (#177).
+- runner builds for targets other than Unix and Windows. Where the standard
+  library cannot split `PATH`, runner splits it on `:` (#173).
+- When no observed provider supports an operation, runner refuses it with
+  `no observed provider can <op>` (#175).
+- Help lists `-V` as an alias of `-v` and `--build-options` as an alias of
+  `--version`, one row each.
+- `run --help` lists `[TASK]`, `[ARGS]`, `-s` and `-p` under Arguments and
+  Options, with one blank line before the closing notes.
+- The network prompt and its refusal name what would run, such as
+  `Installing tools with mise and dependencies with bun` or
+  ``Running `npx eslint` ``. Shadowed installers are left out (#167).
+- runner lists tasks from every mise config root in a monorepo. A nested
+  task keeps its `//dir:task` name, and `run //dir:task` runs it. A root
+  task drops its `//:` prefix.
+
+## [0.27.1] - 2026-09-30
+
+### Added
+
+- Suggest corrections for mistyped commands and declared tasks before
+  attempting package or tool-manager fallbacks. Exact local matches still
+  win, and suggestions are never executed automatically. Suggest `--version`
+  for a bare `version` token when no local task matches (#163).
+
+### Changed
+
+- Keep task stdout undecorated in GitHub Actions, including parallel tasks,
+  so pipes and command substitutions work without `-q`. Stream stderr live
+  and replay failures at invocation end: one failure is plain, multiple
+  failures get separate groups. Configure failure and successful-task replay
+  with `[output.replay]`; successful tasks are not replayed by default.
+  Actions always streams live, regardless of `[output.parallel] buffer`.
+  Preserve replay text while suspending workflow-command processing so
+  annotations and other side effects do not execute twice (#168).
+- Remove `[output] groups = false` overrides that were only needed to keep
+  Actions pipes clean. The default now preserves Actions stdout and restores
+  terminal task prefixes, while enabling final failed-task replay.
+
+### Fixed
+
+- Require a project manifest before treating Yarn configuration as project
+  evidence, so a home-directory `.yarnrc` no longer selects Yarn by itself
+  (#162).
+- Resolve mise shims in `runner doctor` from the inspected project's context,
+  including custom and legacy shim directories. Distinguish inactive tools
+  from failed resolution and handle an unset home-directory environment
+  (#164).
+- Resolve the website's version from the Cargo workspace so the version label
+  and container-image tags display the version string correctly.
+
+## [0.27.0] - 2026-09-27
+
+### Added
+
+- `--download[=true|false|ask]`, `--no-download`, `RUNNER_DOWNLOAD` and a
+  top-level `download` key in `runner.toml` decide whether a command that
+  downloads may run. Every rung of the run cascade and every exec capability
+  declares whether it can fetch; `run <name>` through `npx`, `bun x`, `uvx`,
+  `deno x` or `mise exec`, `runner install` and a `--package` fetch consult
+  the policy before spawning. Unset, runner asks on an interactive terminal
+  outside CI and allows elsewhere; `ask` without a terminal refuses, and
+  `false` refuses, which makes CI deterministic. Local rungs never ask: the
+  project's own bin dirs, `PATH` and a local exec form such as `yarn run` or
+  `pnpm exec` come before any fetching rung.
+
+- `[install]` takes `frozen`, `scripts` and `tools` as booleans, the config
+  forms of `--frozen`, `--scripts` and `--tools` and their `--no-` forms.
+
+- `list --only <source>` lists one source's tasks, repeatable and
+  comma-separated, and reads `RUNNER_LIST_ONLY`.
+
+- `npx`, `pnpx`, `bunx` and `yarnpkg` are accepted wherever a package manager
+  is named, as `npm`, `pnpm`, `bun` and `yarn`.
+
+- The GitHub Action takes a `version-file` input: a `.tool-versions` file whose
+  `runner` line (or `runner-run`, or a mise backend such as
+  `github:kjanat/runner` or `npm:runner-run`) sets the version to install.
+  `version` wins when both are set, and a file with no such line fails the
+  step. `version` no longer declares `latest` as its default, so an unset
+  `version` can defer to the file; it still installs `latest` when neither is
+  set.
+
+- `--package <name>` selects an npm package, and the task token names one of
+  the binaries its manifest declares: `run --package typescript tsc`. An
+  installed package resolves from its own `package.json`, or from `yarn bin`
+  under Yarn Plug'n'Play, never from the shared `node_modules/.bin` link
+  another package may have won. One that is not installed goes to the package
+  manager's package-selecting form (`npx --package`, `bun x --package`, `pnpm
+  --package= dlx`, `yarn dlx --package`, `deno x npm:<name>/<bin>`, `uvx
+  --from`), honouring `--runtime` and a non-Node `--pm` like the bare-binary
+  fallback does, and is refused when another installed package already
+  provides the binary or when the binary is a path such as `./tool`. A
+  binary the package does not declare is an error
+  naming the ones it has, the multi-binary ambiguity message suggests the
+  `--package` form, and a registry specifier such as `npm:typescript` that no
+  present tool executes is refused with the equivalent (#126).
+
+- `run make`, `run just`, `run task` and `run bacon` invoke the runner's own
+  entry point when the project uses it and no task carries that name, so
+  Make picks its `.DEFAULT_GOAL`, just its default recipe, and so on.
+  Arguments are forwarded. A `--source` choice naming the same runner allows
+  it; one naming another source refuses. A task named after the
+  runner wins (#137).
+
+- `run test` with no `test` task runs the ecosystem's own test runner:
+  `bun test`, `deno test`, `cargo test`, `go test ./...`, `node --test` over
+  every `test.<ext>` and `*.test.<ext>` file below the current directory, and
+  for Python whichever of pytest, nose2, ward, Django's `manage.py test`,
+  tox, nox or `unittest` the project has. Arguments are forwarded; a Node
+  file argument skips discovery.
+
+- Mise tasks carry what `mise tasks --json` declares beyond name and
+  description: `depends`, `depends_post`, `wait_for`, `dir`, `env`, `tools`,
+  `usage`, `file`, `sources`, `outputs`, and `timeout`. `runner why` prints
+  them under the selected task and fills its `dependencies`, `sources`, and
+  `outputs` fields, `list --json` adds `depends`, `dir`, and `usage`, and
+  `doctor --json` fills `tasks[].dependencies`. `cwd` in `why` and `doctor` is
+  the directory the task runs in when the source declares one. The direct TOML
+  fallback keeps `file` and leaves the rest empty.
+
+- `runner install` runs `mise install` before the package managers when the
+  project has a mise config, so tools the config declares (often the package
+  managers themselves) exist before they are called. `--frozen` adds
+  `--locked` when the config's lockfile exists. A project with only a mise
+  config and no manifest installs its toolchain. A missing `mise` binary
+  warns and continues. `--no-tools` skips the step; `runner doctor` lists it
+  under Decisions.
+
+- Tools mise manages are on the `PATH` of every process runner spawns in a
+  mise project, including the package manager `mise install` has just put
+  there.
+
+- `runner doctor` relays what mise says about the project: tools the config
+  declares that are not installed (`mise ls --missing`), and `mise tasks
+  validate` findings such as a missing or circular dependency. They appear
+  under Decisions and Warnings, and as `mise` diagnostics in `--json`.
+
+- `[env]`, `[tools.<name>].env` and `[tasks.<name>].env` set variables on the
+  processes runner spawns, narrowest layer winning. A value set for a task
+  beats the same name set for the tool running it, which beats the
+  project-wide one, which beats the inherited environment. Every layer still
+  contributes the names the narrower ones do not set.
+
+- `runner doctor --json` reports `overrides.env` carrying the variable
+  *names* each layer sets. Values are withheld, since that payload is meant
+  to be pasted into a bug report.
+
+- Shell completion offers a mise task's own flags and argument choices after
+  its name, from the `usage` spec the task declares. `run lower:leaf <TAB>`
+  offers `--fn`; `run baseline:explain <TAB>` offers that argument's
+  `choices`. A flag that takes a value suppresses further flag offers in the
+  position it consumes. Sources without a spec complete nothing.
+
+- A mise task whose spec marks a flag required fails before dispatch when the
+  flag is absent, naming the flag and the task's signature.
+
+- `runner why` prints a mise task's signature (`lower:leaf <--fn <name>>
+  [dir]`).
+
+### Changed
+
+- Settings are one model across flags, variables and `runner.toml`. A setting
+  resolves from the first layer that sets it: CLI, `RUNNER_*` variable,
+  `[tasks.<name>]`, the rest of `runner.toml`, project evidence, default. An
+  explicit `false` counts as a value. Every flag reads a variable derived from
+  its name, `RUNNER_<FLAG>` for a global flag and `RUNNER_<COMMAND>_<FLAG>`
+  for a command's own; a `--no-` form or an alias sets the same variable as
+  its flag, and the `run` binary's own flags read `RUNNER_RUN_*`. `runner
+  doctor` reports an invalid variable or config value and keeps going; other
+  commands refuse. Renamed and removed settings:
+  - `--explain` and `RUNNER_EXPLAIN` are `--dry-run` and `RUNNER_DRY_RUN`.
+  - `--runner`, `RUNNER_RUNNER`, `[tasks].prefer`, `[tasks].overrides` and
+    string task entries are `--source`, `RUNNER_SOURCE` and
+    `[tasks.<name>].source`. A chosen source is a hard selection.
+  - `[pm].<ecosystem>` is `[tasks.<name>].pm`, or `--pm` for the invocation.
+  - `[runtime].js` is `[runtime].javascript`, also settable per task.
+  - `-k`, `-K`, `[chain].keep_going` and `[chain].kill_on_fail` are
+    `--on-fail continue|wait|kill`, `RUNNER_ON_FAIL` and `[chain].on_fail`;
+    `-k` and `-K` stay as aliases, and giving two of them is a usage error.
+  - `--no-warnings` and `RUNNER_NO_WARNINGS` are `--warnings`,
+    `--no-warnings` and `RUNNER_WARNINGS`.
+  - `[runner]` is `[output]`, with `task_timing` renamed `timing` and
+    `fatal_errors` folded into `errors`. `[host].diagnostics` is
+    `[output.tool].quiet`. A task's `verbosity`, `stdout` and `stderr` are
+    `[tasks.<name>.output]`, `[tasks.<name>.output.tool].quiet` and the
+    `[tasks.<name>.output.task]` booleans `stdout` and `stderr`.
+  - `[github].group_output`, `[github].group_parallel` and
+    `[parallel].grouped` are `[output].groups` and
+    `[output.parallel].buffer`.
+  - `[install].scripts` takes `true` or `false`.
+  - `--fallback` and `[resolution].fallback` are removed; a task source with
+    no package manager takes one from `PATH`.
+  - `--on-mismatch` and `[resolution].on_mismatch` are removed; a manifest
+    that disagrees with its lockfile wins with a warning.
+  - `[install].on_collision` and `RUNNER_INSTALL_ON_COLLISION` are removed;
+    one package manager installs each shared directory.
+  - `--host-stream` and `[host].stream` are removed.
+
+- `--dry-run` explains and stops. For `run`, `install`, `clean` and both
+  chain modes it prints the plan, the argv, the working directory and the
+  names of the environment keys, asks for no network consent, and executes
+  nothing. Builtins reached through `run` (`run list`, `run info`) parse
+  their own flags and run in the current process, and `--dry-run` names
+  that action.
+
+- `-q` expands into the individual output settings at its own layer and sets
+  only what its level names. `-qq --warnings` shows warnings, and `-q` leaves
+  a task's `[output.tool].quiet` alone. GitHub Actions error annotations
+  follow `[output].errors`.
+
+- One resolver decides the package manager for every ecosystem. The manager
+  that dispatches `package.json` or `pyproject.toml` scripts is chosen from
+  the evidence in the task's scope: a `--pm` or `RUNNER_PM` choice, then a
+  `[tasks.<name>].pm` choice, then the manifest's `packageManager`, then its `devEngines.packageManager`, then
+  the lockfile, then an executable on `PATH`. A lockfile the repository
+  tracks outranks an untracked one beside it. `package.json5` and
+  `package.yaml` declare a manager the same way `package.json` does. `run`,
+  `why`, `doctor` and `list --json` report the same choice, as `pnpm via
+  pnpm-lock.yaml`, `bun via package.json "devEngines.packageManager"
+  (onFail=warn)` or `npm via PATH probe at /usr/bin/npm`, and `why` reports
+  it for the scope of the task it selected. `--pm deno` fills the Node slot,
+  since deno dispatches `package.json` scripts.
+  `--pm cargo` on a `package.json` script is refused as a missing
+  capability.
+
+- `devEngines.packageManager` is checked when a plan is made, so an
+  install or a package exec through the declared manager sees it too, and
+  an `onFail` of `error` refuses before anything spawns. The check applies
+  when that field is what selected the manager: a `packageManager` field, a
+  `--pm` choice or a `runner.toml` choice settles the choice without it, and
+  a manager that cannot take the operation is never asked. The declared
+  range is checked against `<manager> --version` with npm semver; a
+  prerelease build clears the range its release clears. A range that cannot
+  be read proceeds with a cannot-evaluate warning.
+
+- A manifest and a lockfile that name different package managers are
+  reported as a disagreement, naming both files and both managers; the
+  manifest still wins.
+
+- `run test` with no test script and no test files is an error naming the
+  directory and the patterns looked for. Discovered TypeScript tests get
+  `--experimental-strip-types`.
+
+- A task source that cannot be read at the root or the invocation directory
+  refuses `run` with the read error; `list` reports it. Extractors return
+  the tasks they could read with warnings for the rest, so a broken mise or
+  turbo member leaves every other task listed. A Yarn manifest or lockfile
+  that cannot be read stops dispatch.
+
+- Yarn Classic or Berry is decided from `packageManager`, `devEngines`
+  (`>=4` and `^1.22` count), `yarn.lock`, `.yarnrc.yml`, and failing all of
+  those from `yarn --version`. A manifest that names another manager says
+  nothing about Yarn, and `.yarnrc.yml` is Yarn config, weaker than any
+  declaration. One decision drives install, `run`, exec and `--package`, in
+  the member the invocation runs in. Berry's install uses `--immutable`
+  under `--frozen`, and `--no-scripts` denies scripts with
+  `--ignore-scripts` on Classic and `YARN_ENABLE_SCRIPTS=false` on Berry.
+
+- `--runtime bun` on a file Bun would run refuses when Bun is absent. A
+  file in a workspace member runs with the member's `node_modules/.bin`
+  first, whichever runtime takes it, and an explicit
+  `./packages/web/tool.sh` from the root gets `web`'s bin dirs.
+
+- `[tasks.make.env]`, `[tasks.just.env]` and the like reach `run make` and
+  the other default invocations, and `run bacon --ignored` keeps the `--`
+  before the job arguments.
+
+- `deno.json` tasks stay listed when `package.json` names deno as the
+  package manager, `JUSTFILE` in any letter case is a justfile, a `deno.json`
+  or `pyproject.toml` in a parent directory is found from a child
+  directory, a directory holding only `hello.go` runs it with `go run`, and
+  `--pm deno run jsr:@std/http/file-server` reaches `deno x`.
+
+- `run list` and the other builtins take precedence even when two workspace
+  members define a task of that name.
+
+- `.ps1` files run through PowerShell on every platform, with `-NoProfile
+  -ExecutionPolicy Bypass -File`: `pwsh` when it is on `PATH`, else the
+  `powershell` every Windows ships. A runtime that steps in for a file no
+  project runtime takes observes the host before it plans, so `--dry-run`
+  shows which executable won.
+
+- Package managers are probed on `PATH` in one declared order (npm, bun,
+  pnpm, yarn, deno) wherever a task source has no manager of its own.
+  Project roots and workspaces stop at the VCS root, so an unrelated outer
+  lockfile is never adopted. Outside a repository they stop below the home
+  directory or the filesystem root. Inside or outside one, they never climb
+  into an ancestor directory another user owns or can write to, such as
+  `/tmp`, so a `.git` or manifest planted there is ignored.
+
+- Node refuses a `.jsx` or `.tsx` file with the runtime choice that forced
+  it and the runtimes that can run it (`--runtime bun`, `--runtime deno`).
+  File extensions match case-insensitively.
+
+- `RUNNER_INSTALL_PMS` is not read: `runner install` uses every detected
+  package manager. `[task_runner]` is an unknown section.
+
+- `schemas/doctor.example.json` is generated from a typed example, and
+  `doctor --json` names the lockfile policy (`update` or `frozen`), the
+  download policy, the chain failure policy and the output settings under
+  `overrides`, with the origin of each `pm`, `runtime` and `source` choice.
+
+- `runner config init` writes the schema pragma and every default the schema
+  declares, live, and nothing else. The commented scaffold with its prose is
+  gone; the schema is the documentation, on hover through the pragma. The
+  thirteen keys that have an effective default carry it in the published
+  schema. Unknown-key warnings read the recognised fields from the schema
+  too, so a struct field cannot fall out of step with the loader.
+
+- The workspace library crates publish to crates.io as `runner-run-core`,
+  `runner-run-schemes` and `runner-run-providers`, internal to `runner-run`
+  with no stable API. Their Rust library names stay `runner_core`,
+  `runner_schemes` and `runner_providers`.
+
+- The `schema` cargo feature is removed. Every build carries schemars, and
+  `cargo schema` needs no flag.
+
+- `runner why`, `doctor`, `list` and completion rank same-named tasks with
+  the key `runner run` selects by: the tier a chosen source, package manager
+  or runtime puts the source in, then the source's position among the sources that
+  dispatcher runs, then the source's task priority. The default priority is
+  turbo, `package.json`, Makefile, justfile, Taskfile, `deno.json`, Cargo
+  aliases, Go, bacon, mise, `pyproject.toml`. `why --json` reports the key
+  as `match.rank`, which replaces `depth`, `display_order` and
+  `source_priority`, and each `doctor --json` duplicate-name conflict names
+  the field that decided it.
+
+- Two lockfiles of one ecosystem with equal standing resolve in the `PATH`
+  probe order: npm, bun, pnpm, yarn, deno.
+
+- A task addressed by source or workspace member that does not exist there
+  is refused with the address, as `task "site" not found in package.json of
+  workspace member nope`, by `run`, both chain modes and `why` alike.
+
+- A `packageManager` value that names no package manager is reported by the
+  `package.json` it is in, members included.
+
+- `list --json`, `info --json` and the human `doctor` report the signals and
+  the package-manager decision for every task source package managers
+  dispatch, keyed by the source's label: `signals["package.json"]`,
+  `decisions["pyproject.toml"]`. A source appears when a package manager
+  that dispatches it is detected or the project defines its tasks. Each
+  decision is `{ "pm", "via" }` or `{ "error" }`. PATH-probe hits that are
+  version-manager shims are listed under `shims`, each naming its
+  `manager`. `detected.runtimes` lists each runtime the root declares with
+  its expected version, where it is declared and the installed version,
+  and replaces `node_version` and `current_node`. `doctor --json` carries
+  the same signals for each ecosystem whose source package managers
+  dispatch, and a runtime tool for that ecosystem's interpreter.
+
+- A runtime's expected version is read from `.nvmrc`, `.node-version`, the
+  `nodejs` line of `.tool-versions` and `engines.node`. `info` prints every
+  runtime the root declares, and `runner install` warns for each whose
+  installed version falls outside the declared one. An empty `.nvmrc`
+  declares nothing.
+
+- Task FQNs use the source's label, so a Cargo alias is `root:cargo#t`.
+  `list` groups sources in task-priority order. `monorepo` is true when the
+  root declares a workspace. `doctor --json` drops `overrides.install_pms`
+  and `tasks[].self_executable`.
+
+- A task that forwards to another runner's same-named task gets that
+  runner's refusals, so any script that is a bare `make <name>` wrapper
+  forwards only variable assignments. Under `--runtime node`, `node --run`
+  names the `pre` and `post` scripts it skips as a `node` warning, and
+  `runner why` reports the runtime's warnings as the runtime note.
+
+### Fixed
+
+- `--no-scripts` and `--scripts` win over `[env]`, `[tools.<name>].env` and
+  `[tasks.<name>].env`. A repository `YARN_ENABLE_SCRIPTS = "true"` no longer
+  runs lifecycle scripts under `runner install --no-scripts` on Yarn Berry.
+
+- A workspace member symlinked to a directory outside the workspace root is
+  no member, and `clean` never removes a directory that resolves outside the
+  root.
+
+- `run test` with no `test` task tries the next present test runner when one
+  finds no test files. A Go module with a `package.json` runs `go test ./...`
+  instead of refusing for want of `*.test.js` files.
+
+- `runner install -qq` passes the package manager its quiet flag, as `run`
+  does: `npm --silent install`, `npm --silent ci`, `cargo -q fetch`, `uv
+  --quiet sync`, and the same for pnpm, Yarn Classic, Bun, Deno, Poetry and
+  Pipenv.
+
+- `runner install --frozen` in a Bundler project sets `BUNDLE_FROZEN=true`
+  and refuses without `Gemfile.lock`, so Bundler fails instead of rewriting
+  the lockfile.
+
+- `--frozen` refuses before spawning a package manager whose lockfile is
+  absent, naming the directory and the lockfiles it accepts: npm takes
+  `npm-shrinkwrap.json` as well, and Deno the file named with `"lock"` by
+  the nearest Deno config inside the project tree. A mise config
+  without `mise.lock` installs unlocked, since mise lockfiles are opt-in. A
+  lifecycle-script policy the manager cannot express is disclosed by
+  `runner install` and `--dry-run`.
+
+- A name reaches an exec primitive only when the primitive takes its shape:
+  `npx` refuses `user/repo#ref` and `go run` refuses a bare name.
+
+- `go run` of a directory such as `./cmd/tool` or `.` is local and runs
+  under `--no-download`; only a module path such as `example.com/tool@v1`
+  counts as a download.
+
+- `go run` refuses git and URL specs such as `user/repo#ref` and
+  `github:owner/repo`, so a project with both `go.mod` and `package.json`
+  no longer hands them to Go.
+
+- `run .` and `run ..` with a `node_modules/` present no longer read
+  `node_modules/./package.json` or the parent's `package.json` as an
+  installed dependency. A name segment starting with `.` is never a package.
+
+- `run <package>` for a Yarn Plug'n'Play dependency runs the binary named
+  after the package through `yarn exec`, so `run @angular/cli` runs
+  `yarn exec ng` instead of `yarn exec @angular/cli`.
+
+- A plan for a file a rung found carries the bin dirs of the workspace
+  member it sits in, and a member's `node_modules/.bin` precedes the
+  root's. A dependency's binary or a project bin found from a member runs
+  with that member's bin dirs first even when hoisting installed it at the
+  root, and so does one `run --package` selects.
+
+- A package manager the `PATH` fallback admits gets the same installed
+  version and variant as one the project names, so a `package.json` with
+  scripts alone runs Yarn 4 as Berry. A `devEngines` range such as `>=1`
+  admits both Yarn lines, so the installed version decides. The version
+  query runs the Yarn on the host `PATH` in the project directory, so
+  `--dir` sees the Yarn a directory-aware shim serves there. A
+  `node_modules/.bin/yarn` or `node_modules/.bin/node` never runs to report a
+  version. A Yarn whose line is still unknown runs scripts as
+  `yarn run <task>` and gets no `--silent`.
+
+- Python test detection looks in the invocation directory and then the
+  provider's scope, so `conftest.py` beside the tests and `pytest.ini` at
+  the root both select pytest from a subdirectory.
+
+- A `Justfile` that is a symlink is observed and marks the project root, in
+  any spelling.
+
+- A run reports the package manager of the task it selected, in that task's
+  workspace member, and warns about that member's manifest disagreeing with
+  its lockfile.
+
+- `--source just run build` fails when the justfile has no `build` recipe,
+  naming the source and the task.
+
+- `[tasks.<name>].pm` naming a package manager that cannot run the task
+  fails like `--pm`, naming the `runner.toml` that chose it, where it used
+  to fall back to the detected manager.
+
+- Editors complete provider values in `runner.toml` from labels alone. File
+  names and exec binaries such as `deno.json` and `npx` still validate.
+
+- `[tasks.<key>].env` matches the same keys as `[tasks.<key>.output]`:
+  `build`, `package.json:build`, `rfc:build` for a member task,
+  and `rfc:package.json#build`, least specific first.
+
+- A task whose name contains `#`, such as the script `build#prod`, keeps its
+  `[tasks."build#prod"]` settings. Its pm, runtime, source and output
+  settings used to be dropped once the task was selected.
+
+- A `packageManager` value that names no known manager, or ends in an `@`
+  with no version, voids `devEngines.packageManager` too; the lockfile or
+  `PATH` decides.
+
+- On Windows, a file task whose shebang names a POSIX shell (`bash`, `sh`,
+  `zsh`, ..., with or without `.exe`) receives its path in the form that
+  shell reads: relative to the working directory with forward slashes (a
+  `./` prefix kept for a name starting with `-`), or `/c/...` for a file
+  elsewhere. A shell named by a Unix path (`#!/bin/sh`) is found on `PATH`
+  by its name, since `\bin\sh` exists on no Windows drive (#121).
+
+- `go run` for a Go task passes `-buildvcs=true` when the project sits in a
+  checkout Go can read (Git, Mercurial, Subversion, Bazaar, Fossil), that
+  tool is on `PATH`, and the toolchain is Go 1.18 or newer, so the binary's
+  `debug.ReadBuildInfo` carries the revision instead of `(devel)`. A
+  `GOFLAGS` in runner's environment that already decides `-buildvcs` or
+  `--buildvcs` is left alone. A single Go file is never stamped, since Go
+  stamps nothing into `command-line-arguments` (#130).
+
+- `runner install` reports which package manager and program it was waiting
+  on when `wait()` fails, and stops and reaps the child first, matching the
+  parallel install lanes (#135).
+
+- A make target, or a package script that is a bare `make <name>` wrapper,
+  forwards only variable assignments (`NAME=value`, `NAME+=value`, `NAME:=value`
+  and the other GNU make forms), which the recipe reads as `$(NAME)`. Any other
+  word is refused before make runs, naming the word and the two ways to pass
+  it. `run --help` says so (#128).
+
+- `runner install` in a project with no package manager runs the project's
+  own `install` task when one exists, printing the same dispatch line as
+  `run install` (#129).
+
+- `runner doctor` prints signals and a decision only for task sources the
+  project uses (#122). The PATH probe lists one manager per line, with a
+  shim's target on a continuation line (#110).
+
+- `run <name>` with no matching task looks for `<name>` in the project's
+  own bin dirs and on `PATH` before any rung that can download, so an
+  installed `npx` or `make` runs as itself (#136). The fetching rungs come
+  last: `mise exec -- <name>` when the project uses mise, then the package
+  manager's exec primitive. On a terminal, a fetching rung asks `[y/N]`
+  first; a pipe proceeds. The resolver's `PATH` probe also searches mise's
+  tool dirs, so a project whose only package manager is mise-managed and
+  not yet activated detects it.
+
+- Mise task discovery accepts task references in `run` arrays
+  (`run = [{ task = "check" }]`) (#138). Referenced tasks render as `mise
+  run <task>` in the description column; step shapes runner does not model
+  are skipped.
+
+- Mise task discovery accepts a dependency carrying arguments
+  (`depends = [{ task = "gen", args = ["foo"] }]`, which mise emits as
+  `["gen", "foo"]`) and a structured tool request
+  (`tools = { node = { version = "22" } }`).
+
+- A failing `mise tasks --json` is reported. The TOML fallback serves a
+  project where mise is not installed.
+
+- `--frozen` finds the lockfile for a mise config outside the project root:
+  `.config/mise.toml`, `mise/config.toml` and `mise.local.toml` each pair
+  with their own lockfile.
+
+- A `--pm` or `RUNNER_PM` choice without an exec primitive refuses `run
+  <name>` once the local rungs miss, naming the chosen manager. A `--pm`
+  choice with an exec primitive is the only manager asked.
+
+- Task sources are read concurrently, on as many threads as the host runs
+  at once, so `run`, `list` and completion wait for the slowest extractor.
+
+- `runner clean` from a workspace member removes the root's directories as
+  well as the member's.
+
+- `--dry-run` reports the quiet support of the package manager variant in
+  the plan's scope, such as a Yarn Berry member under a Classic root.
+
+- A builtin in a parallel chain (`list`, `info`, `completions`, `clean`)
+  runs once the other items have spawned, and its output goes through the
+  chain's prefixed lines or its own group. Its `clean` prompt reads as
+  declined, and `install` is refused there.
+
+- `run test` through Node discovers `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`
+  and `.cts` test files. A project whose only tests are `.jsx` or `.tsx`
+  gets the no-test-files error.
+
+- `runner install` with no package manager signal at the root installs
+  through the managers observed in the root scope. A manager declared only
+  in a workspace member stays out of the root install.
+
+- `--runtime` on a task in another workspace member looks for the runtime in
+  that member, so `--runtime bun` from the root runs a member script when
+  Bun is declared only in the member.
+
+- A `--pm` or `RUNNER_PM` choice absent from the invocation scope refuses
+  `run <name>` once the local rungs miss, with `no evidence for package
+  manager <name>`.
+
+- `run test foo.test.ts` through Node passes `--experimental-strip-types`
+  for a TypeScript file named on the command line.
+
+- `run make`, `run just` and the other default entry points refuse under a
+  `--source` choice naming another source.
+
+- `run --package <name> <bin>` under Yarn Plug'n'Play runs `yarn bin` in the
+  invoking workspace member and accepts a `.pnp.cjs` there or at the root.
+
+- `runner install` in a project with another ecosystem detected also
+  installs through a package manager the `PATH` fallback admits for an
+  observed task source, such as npm for a bare `package.json` beside
+  `Cargo.toml`. `doctor` reports the same install set.
+
+- `runner install` with two lockfiles that write one install directory,
+  such as `bun.lock` beside `package-lock.json`, runs one installer and
+  reports the other as shadowed. The install directories come from each package manager's declaration, so uv,
+  Poetry and Pipenv sharing `.venv` collide too.
+
+- A package manager chosen beside a runtime dispatches the task on that
+  runtime. npm, pnpm and Yarn run on Node, and Bun stands in for Node:
+  `--pm pnpm --runtime bun run build` runs `pnpm run build` with Bun answering
+  to `node` for its scripts. A runtime that cannot stand in is refused naming
+  both: `runner cannot run the task under package manager pnpm on runtime deno:
+  deno does not stand in for node`. The same holds for `[tasks.<name>].pm`
+  beside a runtime from any layer.
+
+- A runtime or package manager that only `[tasks.<name>]` chooses counts as
+  present for that task when it is on `PATH`, so
+  `[tasks.build.runtime] javascript = "bun"` runs `build` on Bun without a Bun
+  lockfile while other tasks, files and `install` keep their defaults.
+
+- `list`, `doctor` and `why` report the source and runtime a task table
+  selects, as `run` uses them.
+
+- `--no-download` or `--no-warnings` after a subcommand overrides the
+  positive flag before it, and the reverse. A short spelling counts by its
+  position too, alone or in a cluster: `install --no-frozen -f` and
+  `install --no-frozen -qqf` install frozen.
+
+- A valid command-line value overrides an invalid `RUNNER_*` value for the
+  same setting: `RUNNER_PM=bogus runner --pm npm` runs with npm.
+
+- `--on-fail continue -k` and `-K --on-fail kill` are accepted. Flags that
+  give `on_fail` different values are still a usage error.
+
+- The `runner.toml` schema accepts provider aliases (`npx`, `pnpx`, `bunx`,
+  `yarnpkg`) wherever it accepts a provider name.
+
+- A mise shim for Volta no longer marks every mise shim as a Volta shim in
+  `doctor`, `info` and their JSON.
+
+- A command-line choice displaces its opposite from the environment:
+  `RUNNER_RUN_PARALLEL=1 runner run -s a b` runs in sequence and
+  `RUNNER_LIST_JSON=1 runner list --raw` prints names. Both of a pair set in
+  the environment is a usage error.
+
+- Under a `--source` choice a bare name the source does not supply is refused
+  instead of running a program from `PATH`. File paths, builtins, the
+  chosen runner's own entry point and the chosen source's own program still
+  run: `runner --source cargo run cargo --version` and `runner --source turbo
+  run turbo` find it in the project's bin dirs or on `PATH`.
+
+- `RUNNER_QUIET` and `-q` each expand at their own layer, so
+  `RUNNER_QUIET=2 runner -q` still hides warnings and quiets the tool.
+
+- `runner lsp` reads `runner.toml` with the TOML parser, so hover, completion
+  and diagnostics work under quoted keys such as
+  `[tasks."package.json:build".runtime]`. Config warnings and errors print
+  such keys quoted.
+
+- A `packageManager` naming Deno dispatches `package.json` scripts through
+  `deno task` when an npm lockfile or a `devEngines.packageManager` naming
+  npm sits beside it.
+
+- A `Justfile` symlink whose target is missing is absent; the other task
+  sources are still read.
+
+- A parallel chain item whose output cannot be written, as with stdout on a
+  full disk, fails with exit 1 in both the prefixed and the grouped mode, and
+  so does a parallel install lane.
+
+- `--pm deno` or `--runtime deno` runs the `deno.json` task over a
+  `package.json` script of the same name, in the order the chosen provider
+  lists its sources. A `--runtime` choice ranks its sources before a `--pm`
+  choice does, so `--pm bun --runtime deno check` runs the Deno task.
+
+- The dispatch arrow for a file a runtime runs names the runtime's words
+  and stops at the file, so positional arguments stay `[args]`.
+
+- `--dry-run` reports a package manager with one quiet flag as applying the
+  quiet level, and a `-qqq` request against it records the clamp to quiet.
+
+- The name-conflict footer of `runner list` and the `doctor` conflicts name
+  the task `runner run` selects under a `--source`, `--pm` or `--runtime`
+  choice.
+
+- Inside a workspace member nested in another member, the inner member is
+  the current one. A bare task name both define runs the inner member's
+  task, and `runner install` and `runner list` treat the inner member's tasks
+  as local.
+
+- A package manager a task's `pm` chooses is admitted from `PATH` at the
+  root when only another workspace member shows it, so a member's
+  `pm = "pnpm"` task runs when a sibling holds `pnpm-lock.yaml`.
+
+- A `--runtime` choice leaves `runner run <name>` in a Python, Go or Rust
+  project to that project's exec primitive, so `--runtime bun ruff` in a uv
+  project runs `uvx ruff` and warns that the runtime was not applied, with or
+  without `--pm uv`.
+
+- `runner.toml` is read from the project or workspace root, so its settings
+  apply when runner runs from a subdirectory or a member, and `runner config`
+  reads, writes and prints the root's file. A `runner.toml` or
+  `.runner.toml`, in the directory or its `.config/`, marks the root on its
+  own. `runner config path`, `show` and `validate` name the file that was
+  loaded, and `runner config init` refuses when any of those files exists and
+  overwrites that file under `--force`.
+
+- Bundler's built-in test runner is `bundle exec rake test`, so `runner test`
+  runs `rake` inside the bundle.
+
+- A `package.json` or `pyproject.toml` that does not parse declares no
+  package manager, and the other task sources still list and run. A broken
+  `package.json` is reported as unreadable.
+
+- Under `--source`, a task the chosen source lacks is refused as missing from
+  that source even when another source, such as `turbo.json` or `deno.json`,
+  cannot be read. The chosen source being unreadable still stops the run.
+
+- The directory holding a stand-in link, such as Bun linked as `node`, is
+  named by the user's uid and created with mode 0700. A directory at that path that is a symlink, belongs
+  to another user, or is writable by group or others is refused instead of
+  being put on the task's `PATH`.
+
+- `runner test` under `--pm`, `RUNNER_PM` or a `runner.toml` package manager
+  reports that manager's refusal instead of running another manager of its
+  ecosystem, so `--pm npm test` with only `.tsx` tests no longer runs `bun
+  test`. A chosen manager with no evidence in the project is refused. Other
+  ecosystems still run their own tests, so `RUNNER_PM=npm runner test` in a
+  Cargo project runs `cargo test`.
+
+- A task in a workspace member that calls `runner` again no longer repeats the
+  workspace's detection and config warnings.
+
+### Security
+
+- `[env]`, `[tools.<name>].env` and `[tasks.<name>].env` in a repository
+  `runner.toml` may not set `PATH`, `BASH_ENV`, `ENV`, `LD_PRELOAD`,
+  `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_*`, `NODE_OPTIONS`, `BUN_OPTIONS`,
+  `npm_config_node_options`, `npm_config_script_shell`, `PYTHONSTARTUP`,
+  `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `RUBYOPT`, `RUBYLIB`,
+  `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `GOFLAGS`, `RUSTC`,
+  `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC`,
+  `CARGO_BUILD_RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`,
+  `CARGO_TARGET_<triple>_RUNNER`, `CARGO_TARGET_<triple>_LINKER`,
+  `GIT_CONFIG*`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`,
+  `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_TEMPLATE_DIR`,
+  `BASH_FUNC_*`, `MAKEFILES`, `npm_config_userconfig`,
+  `npm_config_globalconfig`, `YARN_RC_FILENAME`, `YARN_YARN_PATH`,
+  `GCONV_PATH`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` or `_JAVA_OPTIONS`.
+  npm config names match in any case. A layer that does is refused before
+  anything spawns, naming the variable, so a checkout cannot choose what code
+  a tool loads.
+
+- The toolchain step resolves `mise` from the host `PATH`. It was spawned with
+  the project's own bin directories front-loaded, so an executable committed
+  to `node_modules/.bin/mise` ran in place of the real one, before the package
+  managers and under the identity running `runner`, and neither `--frozen` nor
+  `--no-scripts` prevented it. Task dispatch is unchanged: a task binary still
+  resolves from `node_modules/.bin` first.
+
+## [0.26.2] - 2026-09-08
+
+### Fixed
+
+- `runner install` names the package manager and executable when one of the
+  detected managers is not on `PATH`, and points at `--pm` and
+  `[install].pms`. It used to fail with a bare `No such file or directory
+  (os error 2)` after the previous manager's output.
+
+## [0.26.1] - 2026-09-05
+
+### Fixed
+
+- Inside a workspace member, its own `Makefile`, `justfile`, `Taskfile`,
+  `mise.toml`, and `bacon.toml` are read again. 0.26.0 anchored task discovery
+  on the workspace root and read only manifest scripts and `deno.json` tasks per
+  member, so `runner --dir playground` listed the root's make targets and
+  reported the member's as not found. Member runner tasks now list bare from
+  inside the member, as `<member>:<task>` elsewhere, and run in the member's
+  directory.
+- A source qualifier (`make:build`) reaches the scope that defines the task.
+  The nearest-scope filter ran before the qualifier, so a root `make:build`
+  shadowed by a member `package.json` script failed with `not found in make`.
+
+## [0.26.0] - 2026-09-05
+
+### Added
+
+- List and run workspace member tasks from the workspace root. Members are
+  read from `package.json` `workspaces`, `pnpm-workspace.yaml`, `lerna.json`,
+  `deno.json` `workspace`, and `Cargo.toml` `[workspace]`; each member's
+  manifest scripts and `deno.json` tasks appear as `<member>:<task>` and run in
+  the member's directory. A bare name resolves to the root first, then to the
+  single member defining it; a name several members define is refused with the
+  qualified spellings. `doctor --json` reports `project.workspace` and scopes
+  every task and source by member; `list --json` gains `tasks[].member`;
+  completions offer `<member>:<task>`.
+- Anchor detection on the workspace root from any directory beneath it.
+  Inside a member, that member's tasks win bare names and lead completions,
+  the root's follow, and a shadowed root task stays reachable as
+  `root:<task>`; `<scope>:<source>#<task>` forms resolve from anywhere.
+  Local-file tokens and package-manager exec fallbacks keep resolving against
+  the invocation directory.
+- Per-task `[tasks.<key>]` settings address workspace member tasks as
+  `member:task` or `member:source#task`, layered over the bare name and
+  `source:task` keys per axis. `--explain` reports the scope a task was picked
+  from (current member, root, or member), the scopes it outranked, and the
+  directory it runs in.
+- Add independent `[runner]` output categories, `[host].diagnostics`, and
+  per-task stdout/stderr preservation controls. `--explain` reports the
+  effective policy, applied host arguments, and unsupported reductions.
+  Per-task timing and the final chain summary are separate categories, allowing
+  summary-only output.
+- Per-task `progress`, `groups`, and `task_timing` switches under
+  `[tasks.<key>]` hide one task's dispatch arrow, GitHub Actions group, or
+  chain timing line without a global `-q`. A global quiet rung or `[runner]`
+  `false` still wins over a per-task `true`.
+
+- Release archives, the man-page tarball, the container image, and the npm
+  tarballs carry GitHub build-provenance attestations; `mise install
+  github:kjanat/runner` and `gh attestation verify` check them (https://github.com/kjanat/runner/issues/125).
+- The GitHub Action verifies the downloaded npm tarball with
+  `gh attestation verify`. New inputs: `verify` (`auto`, `require`, `off`) and
+  `token`.
+
+### Changed
+
+- Redesign `-q` through `-qqqq` as distinct output-policy levels. `-q` now
+  affects runner progress only, `-qq` requests safe host quieting, `-qqq`
+  suppresses recoverable runner error decoration, and `-qqqq` mutes all runner
+  text while preserving task streams and exit status. Larger counts clamp to
+  mute. Host adapters now apply only audited controls that preserve task output
+  (https://github.com/kjanat/runner/issues/116). An explicit `-q` merges with
+  the `[runner]` and `[host]` sections instead of replacing them; the quietest
+  setting on each axis wins.
+- `doctor`/`list`/`why` JSON is schema version 1 again. Version 2 (v0.20.0)
+  added fields. `--schema-version` accepts `1`.
+- Inside a member, a root task the member shadows is spelled `root:<name>` in
+  `list` and the dispatch arrow, so the printed token runs that task.
+
+### Fixed
+
+- Two workspace members whose manifests declare no name and whose directories
+  share a basename (`apps/web`, `tools/web`) are now spelled by path in `list`,
+  completions, the dispatch arrow, and every qualification hint, so the printed
+  token runs the task instead of naming both members.
+- A source-qualified name several members define (`package.json:site`) is
+  refused with the qualified spellings, the same as the bare name, instead
+  of running whichever member sorts first.
+- The npm facade no longer throws at startup when `bugs` is the object form,
+  and a missing `/lib` or `/usr/lib` no longer aborts libc detection.
+- A failed install head under fail-fast reports its summary and exit code
+  before chain pre-flight can reject a later token.
 
 ## [0.25.1] - 2026-08-12
 
@@ -1431,8 +2303,7 @@ The format is based on [Keep a Changelog], and this project adheres to [Semantic
   `.cargo/config.toml` chain (cwd up to filesystem root, then
   `$CARGO_HOME/config{,.toml}`) is merged with cargo's precedence
   rules, recursive alias chains are expanded so `runner list` shows
-  the fully-resolved command (`l → clippy --all-targets --all-features
-  -- -D warnings`, `recursive_example → run --release --example
+  the fully-resolved command (`l → clippy --all-targets --all-features -- -D warnings`, `recursive_example → run --release --example
   recursions`), and built-ins (`b/c/d/t/r/rm`) always surface even in
   projects without a user config. User attempts to redefine a built-in
   are silently ignored to match cargo's own rule. `runner run <alias>`
@@ -1589,8 +2460,7 @@ The format is based on [Keep a Changelog], and this project adheres to [Semantic
   `.cargo/config.toml` chain (cwd up to filesystem root, then
   `$CARGO_HOME/config{,.toml}`) is merged with cargo's precedence
   rules, recursive alias chains are expanded so `runner list` shows
-  the fully-resolved command (`l → clippy --all-targets --all-features
-  -- -D warnings`, `recursive_example → run --release --example
+  the fully-resolved command (`l → clippy --all-targets --all-features -- -D warnings`, `recursive_example → run --release --example
   recursions`), and built-ins (`b/c/d/t/r/rm`) always surface even in
   projects without a user config. User attempts to redefine a built-in
   are silently ignored to match cargo's own rule. `runner run <alias>`
@@ -2030,7 +2900,13 @@ The format is based on [Keep a Changelog], and this project adheres to [Semantic
 - `run` alias binary for shorter invocation.
 - Unified commands for task run/list, dependency install, clean, and exec.
 
-[Unreleased]: https://github.com/kjanat/runner/compare/v0.25.1...HEAD
+[Unreleased]: https://github.com/kjanat/runner/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/kjanat/runner/compare/v0.27.1...v0.28.0
+[0.27.1]: https://github.com/kjanat/runner/compare/v0.27.0...v0.27.1
+[0.27.0]: https://github.com/kjanat/runner/compare/v0.26.2...v0.27.0
+[0.26.2]: https://github.com/kjanat/runner/compare/v0.26.1...v0.26.2
+[0.26.1]: https://github.com/kjanat/runner/compare/v0.26.0...v0.26.1
+[0.26.0]: https://github.com/kjanat/runner/compare/v0.25.1...v0.26.0
 [0.25.1]: https://github.com/kjanat/runner/compare/v0.25.0...v0.25.1
 [0.25.0]: https://github.com/kjanat/runner/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/kjanat/runner/compare/v0.24.0...v0.24.1

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "root": "/path/to/project",
   "tasks": [
     {
@@ -92,12 +92,12 @@
     {
       "name": "f",
       "source": "cargo",
-      "alias_of": "run --quiet --bin run -- --pm npm dprint fmt"
+      "alias_of": "run --quiet --bin run -- --pm npm kfmt"
     },
     {
       "name": "format",
       "source": "cargo",
-      "alias_of": "run --quiet --bin run -- --pm npm dprint fmt"
+      "alias_of": "run --quiet --bin run -- --pm npm kfmt"
     },
     {
       "name": "i",
@@ -162,7 +162,7 @@
     {
       "name": "schema",
       "source": "cargo",
-      "alias_of": "run --quiet --features schema -- schema"
+      "alias_of": "run --quiet -- schema"
     },
     {
       "name": "t",

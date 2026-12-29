@@ -54,9 +54,9 @@ run 0.12.2
   cargo           cl                   clippy --all-targets --all-features
   cargo           comp                 run --quiet --bin runner -- completions
   cargo           d                    doc
-  cargo           f                    run --quiet --bin run -- --pm npm dprint fmt
-  cargo           format               run --quiet --bin run -- --pm npm dprint fmt
-  cargo           i                    install --path .
+  cargo           f                    run --quiet --bin run -- --pm npm kfmt
+  cargo           format               run --quiet --bin run -- --pm npm kfmt
+  cargo           i                    install --path crates/cli
   cargo           l                    clippy --all-targets --all-features -- -D warnings -D clippy::all
   cargo           lint                 clippy --all-targets --all-features -- -D warnings -D clippy::all
   cargo           man                  run --quiet --features man -- man
@@ -68,7 +68,7 @@ run 0.12.2
   cargo           rq                   run --quiet
   cargo           rr                   run --release
   cargo           runner               run --quiet --bin runner
-  cargo           schema               run --quiet --features schema -- schema
+  cargo           schema               run --quiet -- schema
   cargo           t                    test
 ```
 
@@ -92,27 +92,30 @@ c             -- → check                                                      
 cl            -- → clippy --all-targets --all-features                                rm            -- → remove
 comp          -- → run --quiet --bin runner -- completions                            rq            -- → run --quiet
 d             -- → doc                                                                rr            -- → run --release
-f             -- → run --quiet --bin run -- --pm npm dprint fmt                       cargo:runner  -- → run --quiet --bin runner
-format        -- → run --quiet --bin run -- --pm npm dprint fmt                       schema        -- → run --quiet --features schema -- schema
-i             -- → install --path .                                                   t             -- → test
+f             -- → run --quiet --bin run -- --pm npm kfmt                             cargo:runner  -- → run --quiet --bin runner
+format        -- → run --quiet --bin run -- --pm npm kfmt                             schema        -- → run --quiet -- schema
+i             -- → install --path crates/cli                                          t             -- → test
 l             -- → clippy --all-targets --all-features -- -D warnings -D clippy::all
 -- Options --
---dir             -- Use this directory instead of the current one
---pm              -- Override the detected package manager (also reads RUNNER_PM when omitted). Valid: npm, yarn, pnpm, bun, cargo, deno, uv, poetry, pipenv, go, bundler (alias: bundle), composer
---runner          -- Override the detected task runner (also reads RUNNER_RUNNER when omitted). Valid: turbo, nx, make, just, task (alias: go-task), mise, bacon
---fallback        -- What to do when no detection signal matches: probe (default, PATH probe), npm (legacy silent fallback), error (refuse). Also reads RUNNER_FALLBACK when omitted.
---on-mismatch     -- What to do when the manifest declaration disagrees with the lockfile: warn (default), error (exit 2), ignore (silent). Also reads RUNNER_ON_MISMATCH when omitted.
---explain         -- Print a one-line trace describing how the package manager was resolved. Also enabled when RUNNER_EXPLAIN is set to a truthy value.
---no-warnings     -- Suppress all non-fatal warnings on stderr. Also enabled when RUNNER_NO_WARNINGS is set to a truthy value.
--q, --quiet       -- Quiet level, repeatable (-q/-qq/-qqq). Silences runner's own output AND passes the spawned tool's silence flag (npm --silent, cargo -q, make -s, ...). -qq also mutes warnings. Also reads RUNNER_QUIET (a number 0-3 or a truthy word); inherited by a nested runner.
---host-stream     -- Keep the host tool's stdout clean by diverting its diagnostics to stderr: inherit (default) | stderr. Only pnpm can (via --use-stderr); other hosts no-op. Also reads RUNNER_HOST_STREAM.
---schema-version  -- Pin JSON output schema version (currently always 1). Affects --json output of doctor/list/why only.
---sequential      -- Run the given tasks sequentially. Conflicts with `--parallel`
---parallel        -- Run the given tasks in parallel. Conflicts with `--sequential`
---keep-going      -- Run every task in the chain regardless of failures. Conflicts with `--kill-on-fail`
---kill-on-fail    -- Parallel only: SIGKILL siblings on first failure. Accepted but unused in sequential mode
+--dir             -- Project directory, the current one when unset
+--pm              -- The package manager to use (npm, yarn, pnpm, bun, deno, cargo, go, uv, poetry, pipenv, bundler, composer)
+--runtime         -- The JavaScript runtime to use (bun, deno, node)
+--source          -- The task source that must supply the task (turbo, package.json, make, just, task, deno, cargo, go, bacon, mise, pyproject.toml)
+--package         -- Run <TASK> as the binary npm package <NAME> declares
+--download        -- Download packages a command needs: true, false or ask
+--no-download     -- Refuse a command that needs a download
+--dry-run         -- Print what would run and why, without running it
+--warnings        -- Print warnings
+--no-warnings     -- Hide warnings
+-q, --quiet       -- Print less, repeatable: -q through -qqqq
+--schema-version  -- Pin --json schema (currently always 1)
+--sequential      -- Chain tasks in order
+--parallel        -- Chain tasks concurrently
+--on-fail         -- What a chain does after a task fails
+--keep-going      -- Alias for --on-fail continue
+--kill-on-fail    -- Alias for --on-fail kill
 --help            -- Print help
---version         -- Print version
+--version         -- Print detailed build information
 ```
 
 ---
@@ -146,7 +149,7 @@ cargo binstall runner-run
 Or on Arch Linux:
 
 <a href="https://repology.org/project/runner-run/versions">
-    <img src="https://repology.org/badge/vertical-allrepos/runner-run.svg" alt="Packaging status" align="right">
+  <img src="https://repology.org/badge/vertical-allrepos/runner-run.svg" alt="Packaging status" align="right">
 </a>
 
 ```sh
@@ -160,7 +163,7 @@ yay  -S runner-run-bin # .. `yay  -S runner-run`
 ```sh
 cargo install runner-run
 cargo install --git=https://github.com/kjanat/runner/ runner-run
-cargo install --path .
+cargo install --path crates/cli
 ```
 
 ```sh
@@ -170,8 +173,8 @@ yay -S runner-run
 
 ```dockerfile
 # Container image, for build stages that run `run`-form package scripts:
-COPY --from=ghcr.io/kjanat/runner:0.25.1 /run /usr/local/bin/run
-COPY --from=ghcr.io/kjanat/runner:0.25.1 /runner /usr/local/bin/runner
+COPY --from=ghcr.io/kjanat/runner:0.28.0 /run /usr/local/bin/run
+COPY --from=ghcr.io/kjanat/runner:0.28.0 /runner /usr/local/bin/runner
 ```
 
 Also on Docker Hub as [`kjanat/runner`][dockerhub]. The image is `scratch` plus
@@ -180,7 +183,7 @@ two musl-static binaries, so one tag serves Alpine and Debian stages alike.
 It also runs directly, if you'd like:
 
 ```sh
-docker run --rm kjanat/runner:0.25.1 --version
+docker run --rm kjanat/runner:0.28.0 --version
 docker run --rm --entrypoint /run -v "$PWD:/w" kjanat/runner build
 ```
 
@@ -202,6 +205,17 @@ The installer also works on Termux/Android (aarch64, best-effort) from runner
 release v0.24.0, where it selects a native `aarch64-linux-android` binary.
 Earlier releases lack that asset, so the installer refuses them on Android.
 
+### Verify provenance
+
+Releases after v0.25.1 carry GitHub build-provenance attestations on every
+release archive, the man-page tarball, and the container image.
+`mise install github:kjanat/runner` checks them on its own; by hand:
+
+```sh
+gh attestation verify runner-v<version>-<target>.tar.gz --repo kjanat/runner
+gh attestation verify oci://ghcr.io/kjanat/runner:<version> --repo kjanat/runner
+```
+
 ---
 
 </details>
@@ -215,9 +229,35 @@ Use the action to install runner in CI ([view on marketplace](https://github.com
 - run: runner install --frozen test build
 ```
 
+The action downloads the platform package from npm, checks it against the
+registry integrity hash, and runs `gh attestation verify` on it when GitHub
+holds a build-provenance attestation for that tarball. `verify: require` makes
+a missing attestation fatal; `verify: off` skips the check.
+
+```yaml
+- uses: kjanat/runner@master
+  with: { version: "0.26", verify: require }
+```
+
+`version-file` reads the version from a `.tool-versions` file instead, so the
+pin asdf and mise use locally is the one CI installs:
+
+```yaml
+- uses: kjanat/runner@master
+  with: { version-file: .tool-versions }
+```
+
+The first line naming `runner`, `runner-run`, or a mise backend for either
+(`github:kjanat/runner 0.26`, `npm:runner-run latest`) supplies the version,
+which takes the same forms as `version`. A file without such a line fails the
+step. `version` wins when both are set.
+
 `runner install` is not a task; it runs the project's toolchain command(s)
 (`npm ci`, `cargo fetch`, `uv sync`, …), then chains the listed tasks
-(`test`, then `build`) sequentially.
+(`test`, then `build`) sequentially. When the project has a mise config,
+`mise install` runs first so the package managers it declares exist before
+they are called, and everything mise manages is on the `PATH` of the
+processes runner spawns next; `--no-tools` skips that step.
 
 That is the point: the workflow stays boring even when the project underneath is
 npm, pnpm, bun, Cargo, Deno, uv, Make, just, or whatever automation that repo
@@ -234,35 +274,70 @@ a long `--keep-going` run does not have to be found by scrolling:
 ```
 
 Under Actions, each failed task also lands in the Annotations panel. The
-annotations follow `[github].group_output`; the roll-up itself does not, so
-opting out of Actions decoration keeps the summary. `--quiet` silences both,
-along with everything else runner prints.
+annotations follow `[output] errors` and the roll-up follows `[output]
+summary`, so `groups = false` keeps both. `-q` hides the roll-up and `-qqq`
+the annotations.
+
+In GitHub Actions, task stdout stays undecorated, including in parallel chains.
+Task stderr remains live and is copied to temporary storage for a final replay
+after the whole invocation finishes. One failed task is replayed plainly;
+multiple failures get separate groups titled `task — exit N`. A failure without
+stderr still gets a line naming the task and exit code. Successful tasks are not
+replayed by default.
+
+`[output.replay] failure = "auto"` selects that behavior; `"grouped"`, `"plain"`
+and `"off"` override it. `success` accepts `"grouped"`, `"plain"` and `"off"`.
+These settings affect replay only, never live stderr. `[output] groups = false`
+and `-q` disable replay altogether. Explicit task stream suppression still
+applies. Command processing is suspended during replay, preserving the original
+text without executing annotations and other side effects twice. Outside Actions
+there is no automatic replay.
 
 ### Quiet, all the way down
 
-`-q` no longer stops at runner's own output — it **crosses into the spawned
-tool**. `run -q build` both hides runner's arrow/trace/summary *and* passes the
-host its own silence flag (`npm --silent`, `pnpm --silent`, `yarn --silent`,
-`bun run --silent`, `cargo -q`, `deno task -q`, `make -s`, `task -s`, `mise
---quiet`, and the `uv`/`poetry` `--quiet`). That matters because some hosts
-(npm on an npm project) write their lifecycle banner to **stdout**, so before
-this a `run -q <task>` piped into a parser was still corrupted one layer down.
-Hosts with no such flag — or whose only "quiet" is a full mute that would eat
-the task's own output (`just`, `turbo`, `go run`, `bacon`, `pipenv`) — are left
-untouched, never an error. The level escalates pytest-style: `-qq` also mutes
-runner's warnings, `-qqq` is the floor. `RUNNER_QUIET` takes a number (`0`–`3`)
-or a truthy word; a falsy word (`0`, `false`, `off`) or a passed `-q` on the
-command line both override it — the former to explicitly turn inherited quieting
-off, the latter because the CLI flag wins over the env. The resolved level is
-inherited by a nested `runner` a task shells out to.
+`-q` is a preset over the individual `[output]` settings:
 
-Orthogonally, `--host-stream stderr` (`RUNNER_HOST_STREAM`) asks the host to
-keep **stdout** clean by routing its diagnostics to stderr. Only pnpm has the
-primitive (`--use-stderr`); elsewhere it no-ops. It composes with any quiet
-level.
+| Level   | Runner output                                            | The tool                |
+| ------- | -------------------------------------------------------- | ----------------------- |
+| `-q`    | Hide progress, groups, timing, the summary, and prefixes | unchanged               |
+| `-qq`   | Also hide warnings                                       | its own quiet flag      |
+| `-qqq`  | Also hide runner's error messages                        | stronger safe reduction |
+| `-qqqq` | Print nothing of runner's own; keep the exit status      | stronger safe reduction |
 
-Both knobs are configurable **per task** in `[tasks]` (see below), so a single
-noisy task can be pinned quiet without a global flag.
+Larger counts clamp to `-qqqq`. Task stdout and stderr survive every rung;
+`[tasks.<name>.output.task] stdout = false` (or `stderr`) discards one.
+`RUNNER_QUIET` takes the count, and nested runner processes inherit it.
+`--dry-run` stays visible and reports the effective settings, the tool's
+arguments, and any fallback.
+
+The preset expands at its own layer and sets only what its row names. `-q`
+with `[output] warnings = false` hides both progress and warnings, `-qq
+--warnings` shows warnings again, and `-q` leaves a task's `[output.tool] quiet`
+alone because `-q` does not touch the tool. `RUNNER_QUIET=2` with `-q` hides
+warnings and quiets the tool, since the variable's preset sets both.
+
+Tool flags are adapter-specific, never inferred from similar names. See the
+[host quiet support matrix](docs/host-quiet-support-matrix.md) for exact flags,
+stream effects, exclusions, and version caveats.
+
+For example, keep only the final chain summary:
+
+```toml
+[output]
+progress = false
+warnings = false
+errors   = false
+groups   = false
+timing   = false
+summary  = true
+
+[output.tool]
+quiet = true
+
+[output.task]
+stdout = false
+stderr = false
+```
 
 <details>
 <summary><i>Install mechanics and outputs</i></summary>
@@ -298,15 +373,20 @@ runner <task> [-- <args...>]        # run a task
 runner run <target> [-- <args...>]  # run a task or command
 run <target> [-- <args...>]         # alias for `runner run`
 
-runner install [--frozen] [--no-scripts|--scripts]  # install dependencies
+runner install [--frozen] [--no-scripts|--scripts] [--no-tools]  # install dependencies
 runner clean [-y] [--include-framework]
-runner list [--raw] [--json]        # list available tasks
+runner list [--raw] [--json] [--only <source>]  # list available tasks
 runner info [--json]                # show detected project info
 runner doctor [--json]              # show every resolver signal
 runner why <task> [--json]          # explain how a task would dispatch
 runner config <init|show|validate|path>  # manage runner.toml
 runner completions [<shell>] [-o <path>]
 ```
+
+### JSON output
+
+`schema_version` is `1` and bumps when a field is removed, renamed, or
+retyped. Ignore keys you do not know. Schemas live in [`schemas/`](schemas/).
 
 ### Forwarding arguments
 
@@ -405,8 +485,14 @@ instead of spawning copies of itself.
 
 `--pm` says who installs and who invokes a script. `--runtime` says what the
 script and the binaries it shells out to actually execute on. Each runtime uses
-its own script runner, file runner and package-exec primitive; the package
-manager gets no vote:
+its own script runner, file runner and package-exec primitive.
+
+A package manager chosen beside a runtime still dispatches the task. npm, pnpm
+and Yarn run on Node, so `--pm pnpm --runtime node` runs `pnpm run <task>`.
+Bun can stand in for Node: `--pm pnpm --runtime bun` runs `pnpm run <task>`
+with Bun answering to `node` for the task's scripts. A runtime that cannot
+stand in for the one the package manager runs on, such as Deno under pnpm, is
+refused with both names:
 
 | `--runtime` | `package.json` script  | local file        | ad-hoc binary |
 | ----------- | ---------------------- | ----------------- | ------------- |
@@ -445,8 +531,31 @@ under `--runtime deno`) outranks the other sources while a runtime is forced,
 so `--runtime bun build` in a turborepo runs the script rather than the turbo
 task.
 
-Set it per project with `[runtime].js`, or per invocation with
-`RUNNER_RUNTIME`. Nested `runner`/`run` calls inherit it.
+Set it per project with `[runtime] javascript`, per task with
+`[tasks.<name>.runtime] javascript`, or per invocation with `RUNNER_RUNTIME`.
+Nested `runner`/`run` calls inherit the flag and the variable.
+
+### Package selection
+
+A bare binary name resolves through whichever package won the shared
+`node_modules/.bin` link. `--package` names the package instead, and the task
+token names one of the binaries its manifest declares:
+
+```sh
+run --package typescript tsc -v     # typescript's own bin/tsc, never another package's tsc
+run --package typescript tsserver   # any binary the manifest declares
+```
+
+An installed package resolves from its own `package.json`, or from `yarn bin`
+under Yarn Plug'n'Play. One that is not installed goes to the package manager's
+package-selecting form: `npx --package`, `bun x --package`,
+`pnpm --package=<name> dlx`, `yarn dlx --package` (Yarn 2+),
+`deno x npm:<name>/<bin>`, `uvx --from`; `--runtime` and a non-Node `--pm`
+pick the form the same way they do for a bare binary. A binary the package does
+not declare is an error listing the ones it has, and so is a fetch for a binary
+another installed package already provides, since the fetched package could not
+be told apart from it. An `npm:` prefix on a task token is refused with the
+equivalent `--package` form.
 
 The `run` binary is equivalent to `runner run`, so:
 
@@ -468,17 +577,19 @@ use `run install` / `runner run install` to reach a task called `install`.
 ## Configuration
 
 Auto-detection needs no config. To override it per project, drop a
-`runner.toml` at the repo root. Scaffold one with every knob documented:
+`runner.toml` at the repo root. Scaffold one from the schema:
 
 ```sh
-runner config init          # write a commented runner.toml (--force to overwrite)
+runner config init          # write the schema pragma and every default (--force to overwrite)
 runner config show          # print the effective config (--json for machine output)
 runner config validate      # parse + check it; exit 2 on error
 runner config path          # print the resolved runner.toml path
 ```
 
-Settings layer, highest priority first: **CLI flags → `RUNNER_*` env vars →
-`runner.toml` → manifest declarations** (`packageManager`, `devEngines`).
+Settings layer, highest priority first: **CLI flags, `RUNNER_*` variables,
+`[tasks.<name>]`, the rest of `runner.toml`, project evidence** (lockfiles,
+`packageManager`, `devEngines`), **defaults**. An explicit `false` is a value
+and overrides the layers below it. `env` maps merge by variable name.
 
 `runner config init` writes a `#:schema` directive on line 1, so editors with a
 TOML language server (tombi, taplo) get autocompletion and validation with no
@@ -487,83 +598,103 @@ extra setup.
 ```toml
 #:schema https://kjanat.github.io/runner/schemas/runner.toml.schema.json
 
-# Force the package manager per ecosystem, overriding lockfile detection.
-[pm]
-node   = "pnpm"  # npm | pnpm | yarn | bun | deno
-python = "uv"    # uv | poetry | pipenv
+# Downloads a command needs: true, false or "ask". Unset, runner asks on an
+# interactive terminal outside CI and allows elsewhere. "ask" without a
+# terminal refuses.
+download = "ask"
 
-# Per-task configuration, keyed by task name the way Cargo's [dependencies] is
-# keyed by crate name. `prefer` (global rank) and `overrides` (legacy per-task
-# pin map) are reserved keys; every other key is a task entry. A task entry is
-# either a string (shorthand source/runner pin, like serde = "1.0") or a table
-# of settings (runner, verbosity, ... like serde = { version, features }).
-# Labels are task runners, package managers (bun, npm, ... map to package.json),
-# or source names (package.json). Rank-only: unlisted sources still run. An
-# explicit qualifier (package.json:test), --runner, or --pm still outranks these.
-[tasks]
-prefer    = ["turbo", "bun"]                  # global order: turbo, then package.json
-overrides = { dev = "bun", build = "turbo" }  # legacy per-task pins beat the order
+[runtime]
+javascript = "bun"  # node | bun | deno
 
-# Task entries (Cargo-[dependencies] style):
-# build = "turbo"                                  # string → source/runner pin
-# test  = { runner = "bun", verbosity = "quiet" }  # table of per-task settings
-# [tasks.lint]                                      # sub-table form
-# verbosity = { level = "quiet", stream = "stderr" }  # off|quiet|very-quiet|silent
-
-# `verbosity` is the per-task form of the -q / --host-stream flags: a string
-# (off|quiet|very-quiet|silent) or a { level, stream } table, deep-merged under
-# any global flag/env. So a single noisy task can run quiet without -q.
-
-# Deprecated, superseded by [tasks] above. Legacy ranked allow-list of task
-# runners that also *restricts* candidates (a same-named task under an unlisted
-# runner is rejected). Still honored for existing configs, with a warning.
-# [task_runner]
-# prefer = ["just", "turbo"]  # turbo, nx, make, just, task, mise, bacon
-
-# Restrict which detected package managers `runner install` runs. Empty/absent
-# installs every detected PM. Overridden by RUNNER_INSTALL_PMS
-# (comma-separated). `[pm]` above only scopes script dispatch, not the install
-# fan-out.
-# `on_collision` decides what happens when two of them write the same directory
-# (bun and a nodeModulesDir-enabled deno both writing node_modules). "resolve"
-# (the default) installs with the PM the resolver already picked for the
-# ecosystem and skips the other, saying so; naming both in `pms` runs both, one
-# after another over the shared tree. "error" refuses to pick and exits 2.
-# Overridden by RUNNER_INSTALL_ON_COLLISION.
-# `scripts` controls install-time lifecycle scripts (the main supply-chain
-# attack surface): "deny" skips them where the PM allows it
-# (npm/yarn/pnpm/bun/composer; deno already denies); "allow" forces them on
-# where the PM can express it (npm --no-ignore-scripts, yarn-berry
-# YARN_ENABLE_SCRIPTS=true, deno --allow-scripts), useful now that npm/pnpm are
-# moving to scripts-off-by-default. bun and pnpm (>=10) can't be forced on by a
-# flag (their dependency build scripts need a trustedDependencies /
-# onlyBuiltDependencies manifest allowlist runner won't write), so they warn.
-# Precedence: CLI --no-scripts/--scripts > RUNNER_INSTALL_SCRIPTS > [install].scripts.
-[install]
-pms          = ["bun"]    # only install with these; each must be detected
-scripts      = "deny"     # deny | allow  (absent = each PM's own default)
-on_collision = "resolve"  # resolve (one writer per install dir) | error
-
-# Resolver policy knobs.
-[resolution]
-fallback    = "probe"  # probe (PATH probe) | npm (legacy) | error
-on_mismatch = "warn"   # warn | error (exit 2) | ignore  (manifest vs lockfile)
-
-# Failure policy for `-s`/`-p` chains and `install <tasks>`.
-# keep_going and kill_on_fail are mutually exclusive; setting both is an error.
 [chain]
-keep_going   = false  # run every task despite failures (same as -k)
-kill_on_fail = false  # parallel: kill siblings on first failure (same as -K)
+on_fail = "wait"  # continue | wait | kill
 
-# GitHub Actions output grouping (active only under Actions).
-[github]
-group_output   = true  # ::group:: each task; annotate failed chain tasks
-group_parallel = true  # buffer parallel tasks, print each as one block
+[install]
+tools   = true   # `mise install` first when a mise config is detected
+frozen  = false  # install exactly what the lockfile pins
+scripts = false  # dependencies' lifecycle scripts; unset keeps each manager's default
 
-# Parallel (`-p`) output presentation outside GitHub Actions.
-[parallel]
-grouped = false  # buffer + print each task as one block on completion
+[output]
+warnings = true  # detection warnings and unresolved task-name conflicts
+errors   = true  # runner's error text; a failed command still fails
+summary  = true  # the roll-up after a chain
+progress = true  # the `→ source task` line
+groups   = true  # final Actions replay; terminal prefixes outside Actions
+timing   = true  # each task's timing line, including single-task runs
+
+[output.tool]
+quiet = false  # pass the tool its own quiet flag (npm --silent, make -s)
+
+[output.task]
+stdout = true  # false discards the task's stdout
+stderr = true
+
+[output.parallel]
+buffer = false  # optional blocks outside Actions; Actions always streams live
+
+[output.replay]
+failure = "auto"  # auto, grouped, plain, off
+success = "off"   # grouped, plain, off
+
+[env]
+FORCE_COLOR = "1"
+
+[tools.npm.env]
+npm_config_fund = "false"
+
+# `source` is a hard selection: the task must come from that source.
+[tasks.build]
+source  = "turbo"
+pm      = "pnpm"
+runtime = { javascript = "node" }
+env     = { NODE_ENV = "production" }
+
+[tasks.build.output]
+timing = false
+
+# Keys layer from least to most specific: `site` (every task by that name),
+# `package.json:site` (that source), `rfc:site` (workspace member `rfc`),
+# `rfc:package.json#site` (the name `doctor --json` prints).
+[tasks."rfc:site".output.task]
+stdout = false
 ```
+
+`[tasks.<name>.output]` takes the same `progress`, `groups`, `timing`, `tool`
+and `task` settings as `[output]`.
+
+`scripts = false` skips install-time lifecycle scripts where the package
+manager allows it (npm, yarn, pnpm, bun, composer; deno denies them already).
+`scripts = true` forces them on where the manager can express it. bun and pnpm
+10+ need a `trustedDependencies` / `onlyBuiltDependencies` allowlist in the
+manifest for that and warn instead.
+
+### Environment variables
+
+Every flag reads a variable named after it: `RUNNER_<FLAG>` for a global flag
+and `RUNNER_<COMMAND>_<FLAG>` for a command's own. A `--no-` form and an alias
+set the same variable as their flag. The `run` binary's own flags read
+`RUNNER_RUN_*`.
+
+| Variable                 | Flag                                       |
+| ------------------------ | ------------------------------------------ |
+| `RUNNER_DIR`             | `--dir`                                    |
+| `RUNNER_PM`              | `--pm`                                     |
+| `RUNNER_RUNTIME`         | `--runtime`                                |
+| `RUNNER_SOURCE`          | `--source`                                 |
+| `RUNNER_PACKAGE`         | `--package`                                |
+| `RUNNER_DOWNLOAD`        | `--download`, `--no-download`              |
+| `RUNNER_ON_FAIL`         | `--on-fail`, `-k`, `-K`                    |
+| `RUNNER_DRY_RUN`         | `--dry-run`                                |
+| `RUNNER_WARNINGS`        | `--warnings`, `--no-warnings`              |
+| `RUNNER_QUIET`           | `-q` (takes the count)                     |
+| `RUNNER_INSTALL_FROZEN`  | `runner install --frozen`, `--no-frozen`   |
+| `RUNNER_INSTALL_SCRIPTS` | `runner install --scripts`, `--no-scripts` |
+| `RUNNER_INSTALL_TOOLS`   | `runner install --tools`, `--no-tools`     |
+| `RUNNER_LIST_ONLY`       | `runner list --only` (comma-separated)     |
+
+Boolean variables take `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off`.
+`runner doctor` reports a variable with an invalid value and keeps going;
+other commands refuse to run.
 
 Unknown keys are rejected at parse time. Every field is optional; omit a
 section to keep its defaults. A committed JSON Schema lives at
@@ -582,11 +713,10 @@ runner lsp                  # speaks LSP over stdio
 It provides, reusing the same logic the CLI uses:
 
 - **diagnostics**, the exact `runner config validate` checks (syntax, unknown
-  keys, bad package-manager / runner / source labels, conflicting policies) plus
-  deprecation hints, live as you type;
+  keys, bad package-manager / runtime / source labels), live as you type;
 - **hover**, section and field documentation, sourced from the JSON Schema;
-- **completion**, section names, field names, and value sets (package managers,
-  the `[tasks]` runner/PM/source labels, policy enums, booleans).
+- **completion**, section names, field names, task names, and value sets
+  (package managers, runtimes, sources, policy enums, booleans).
 
 Point your editor's generic LSP client at `runner lsp` for files named
 `runner.toml`. Example (Neovim):
@@ -634,8 +764,47 @@ pyproject.toml [project.scripts] (run via uv / poetry / pipenv)
 It also understands monorepo/workspace context from:
 
 ```text
-turbo, nx, pnpm, npm/yarn workspaces, Cargo workspaces
+turbo, nx, pnpm-workspace.yaml, npm/yarn/bun workspaces, lerna.json,
+deno.json workspace, Cargo workspaces
 ```
+
+From the workspace root, every member's `package.json` scripts and `deno.json`
+tasks are listed and runnable:
+
+```console
+$ runner list
+  package.json    rfc:site
+  package.json    rfc:typecheck
+  package.json    @acme/web:site
+  cargo           test
+
+$ run rfc:site            # member by manifest name, path, or directory name
+$ run apps/web:site
+$ run typecheck           # bare name: only `rfc` defines it, so it runs there
+$ run site                # error: `rfc` and `@acme/web` both define it
+```
+
+Every directory beneath the workspace root sees the whole workspace. Inside a
+member, that member's tasks come first and complete bare; the root's tasks are
+next; other members stay `member:task`. A root task a member shadows is
+reachable as `root:task`. Local-file tokens (`./gen.sh`) and package-manager
+exec fallbacks still resolve against the directory you are in.
+
+```console
+$ cd rfc
+$ runner list
+  package.json    site                # rfc's
+  package.json    typecheck
+  package.json    @acme/web:site
+  cargo           test                # the root's
+```
+
+A root task always wins a bare name over another member's same-named task. A
+bare name that several members define is refused with the qualified spellings.
+Member tasks run in the member's directory through the package manager the
+root resolves to. `doctor --json` and `why --json` address every task as
+`<scope>:<source>#<task>` with `scope` being `root` or the member name, and
+that form works from any directory in the workspace.
 
 <details>
 <summary><i>Support notes</i></summary>
@@ -645,6 +814,12 @@ not extract Nx tasks as direct task entries yet.
 
 When multiple sources define the same task, runner chooses deterministically:
 turbo tasks first, then package manifest scripts, then other matching sources.
+
+Workspace members contribute their own manifest scripts (`package.json`,
+`package.json5`, `package.yaml`) and `deno.json` tasks. Other sources
+(`Makefile`, `justfile`, …) are read from the root only. A member whose name
+collides with a source label (`just`, `make`, `deno`, …) must be addressed by
+path.
 
 ---
 

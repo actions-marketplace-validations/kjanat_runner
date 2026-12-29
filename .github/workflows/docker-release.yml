@@ -8,7 +8,7 @@ on:
   workflow_call: { inputs: { tag: { required: true, type: string }, run-id: { required: true, type: string } } }
   workflow_dispatch:
     inputs:
-      tag: { description: Release tag to publish (e.g. v0.25.1), required: true, type: string }
+      tag: { description: Release tag to publish (e.g. v0.28.0), required: true, type: string }
       run-id:
         description: |-
           release.yml run ID that produced the dist artifact for this tag.
@@ -24,10 +24,11 @@ jobs:
   publish:
     name: publish image
     runs-on: ubuntu-latest
-    if: inputs.readme-only != true && startsWith(inputs.tag, 'v')
+    timeout-minutes: 30
+    if: github.repository == 'kjanat/runner' && inputs.readme-only != true && startsWith(inputs.tag, 'v')
     # Serialize so dispatch and the release pipeline can't race the same tag.
     concurrency: { group: "docker-publish-${{ inputs.tag }}", cancel-in-progress: false }
-    permissions: { contents: read, packages: write, actions: read }
+    permissions: { contents: read, packages: write, actions: read, id-token: write, attestations: write }
     environment: { name: docker, url: "https://hub.docker.com/r/${{ github.repository }}" }
     steps:
       - uses: actions/checkout@v7
@@ -37,7 +38,7 @@ jobs:
           sparse-checkout: ".github/scripts\n.github/actions\n.github/docker"
           sparse-checkout-cone-mode: false
 
-      - uses: ./.github/actions/dist-artifact
+      - uses: $/.github/actions/dist-artifact
         with: { run-id: "${{ inputs.run-id }}", token: "${{ secrets.GITHUB_TOKEN }}" }
 
       - name: prepare build context
@@ -62,8 +63,24 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}
 
       - name: build image
+        id: build
         env: { META: "${{ toJSON(steps.meta.outputs) }}" }
         run: bash .github/scripts/docker.sh build
+
+      - name: attest image provenance (ghcr.io)
+        if: env.DRY_RUN == 'false'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: attest image provenance (docker.io)
+        if: env.DRY_RUN == 'false'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: docker.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
 
       # The build needs no emulation (COPY only); executing the arm64 image on an amd64 runner does.
       - uses: docker/setup-qemu-action@v4
@@ -78,8 +95,9 @@ jobs:
   readme:
     name: publish readme
     needs: [publish]
-    if: always() && startsWith(inputs.tag, 'v') && (inputs.readme-only == true || needs.publish.result == 'success')
+    if: always() && github.repository == 'kjanat/runner' && startsWith(inputs.tag, 'v') && (inputs.readme-only == true || needs.publish.result == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     concurrency: { group: docker-readme, cancel-in-progress: false }
     environment: { name: docker }
     steps:

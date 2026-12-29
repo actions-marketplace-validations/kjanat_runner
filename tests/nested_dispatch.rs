@@ -15,7 +15,8 @@
 //! a real `node_modules` bin and a `make` recipe reach the shell.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt as _;
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -54,11 +55,10 @@ impl TempProject {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dir");
         }
-        std::fs::write(&path, contents).expect("write project file");
         if executable {
-            let mut perms = std::fs::metadata(&path).expect("stat").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).expect("chmod +x");
+            write_executable(&path, contents);
+        } else {
+            std::fs::write(&path, contents).expect("write project file");
         }
     }
 
@@ -71,6 +71,23 @@ impl Drop for TempProject {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+fn write_executable(path: &Path, contents: &str) {
+    use std::io::Write as _;
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh writes the executable");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(contents.as_bytes())
+        .expect("contents written");
+    assert!(child.wait().expect("sh exits").success());
 }
 
 fn run_binary() -> PathBuf {
@@ -87,7 +104,30 @@ fn tool_available(bin: &str) -> bool {
 /// Run the `run` binary against `dir` with every `RUNNER_*` var scrubbed and
 /// the binary's own directory prepended to `PATH`, so a task that shells out
 /// to `run` reaches this build rather than an installed one.
+///
+/// Tests run in parallel threads of one process, so a sibling's fork can
+/// briefly hold a just-written script open for writing and the exec of that
+/// script fails with `ETXTBSY`; such a run is retried.
 fn run_in(dir: &Path, args: &[&str]) -> Output {
+    for _ in 0..5 {
+        let output = run_once(dir, args);
+        if !failed_on_text_file_busy(&output) {
+            return output;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    run_once(dir, args)
+}
+
+/// `ETXTBSY` is errno 26 on every unix.
+fn failed_on_text_file_busy(output: &Output) -> bool {
+    !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("Error: ") && line.contains("os error 26"))
+}
+
+fn run_once(dir: &Path, args: &[&str]) -> Output {
     let binary = run_binary();
     let bin_dir = binary.parent().expect("binary lives in a directory");
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -96,16 +136,7 @@ fn run_in(dir: &Path, args: &[&str]) -> Output {
     )
     .expect("PATH joins");
 
-    let mut cmd = Command::new(&binary);
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("RUNNER_")
-        {
-            cmd.env_remove(&key);
-        }
-    }
+    let mut cmd = support::command(&binary);
     cmd.env("PATH", joined)
         .arg("--dir")
         .arg(dir)
@@ -255,17 +286,17 @@ fn explain_names_the_local_package_and_the_binary_it_picked() {
 
     let output = run_in(
         proj.path(),
-        &["--explain", "@typescript/native", "--noEmit"],
+        &["--dry-run", "@typescript/native", "--noEmit"],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(
         stderr.contains("tsc from") && stderr.contains("local dependency"),
-        "--explain must show which binary of which package ran. stderr: {stderr}",
+        "--dry-run must show which binary of which package ran. stderr: {stderr}",
     );
     assert!(
         stderr.contains("@typescript/native"),
-        "--explain must name the package directory. stderr: {stderr}",
+        "--dry-run must name the package directory. stderr: {stderr}",
     );
 }
 

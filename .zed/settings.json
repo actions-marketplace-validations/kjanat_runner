@@ -1,7 +1,7 @@
 {
 	"formatter": [
 		{ "language_server": { "name": "dprint" } },
-		{ "external": { "command": "dprint", "arguments": ["fmt", "--stdin", "{buffer_path}"] } },
+		{ "external": { "command": "kprint", "arguments": ["fmt", "--stdin", "{buffer_path}"] } },
 	],
 	"prettier": { "allowed": false },
 	"lsp": {
@@ -9,7 +9,7 @@
 			"settings": {
 				"json": {
 					"schemas": [
-						{ "fileMatch": ["targets.json"], "url": "./npm/targets.schema.json" },
+						{ "fileMatch": ["targets.json"], "url": "./packaging/npm/targets.schema.json" },
 						{
 							"fileMatch": ["schemas/*.schema.json", "*.schema.json"],
 							"url": "https://json-schema.org/draft/2020-12/schema",
